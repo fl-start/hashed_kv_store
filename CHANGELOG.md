@@ -1,3 +1,30 @@
+## 0.5.0
+
+### Changed
+
+- **`wipeOnLayoutMismatch` now defaults to false.** A recorded layout version that differs from the package's throws `KvLayoutMismatchException` unless the caller asks for the wipe.
+- `close()` no longer abandons calls in flight: writes whose data has all been sent finish first, and anything else throws the new `KvStoreClosedException`. Code that fires writes with `unawaited` needs to handle that error.
+- If a store isolate dies, calls in flight throw `KvStoreClosedException` with the cause and the client reports `isClosed`, so a new one can be spawned.
+- Minimum Dart SDK is now 3.6.
+
+### Removed
+
+- `writeIdlePurgeDuration` and the idle worker purge. The purge could never fire, and if it had, commands already on their way to the exiting worker would have been lost.
+
+### Added
+
+- `durable` on `writeFromStream`, `writeFromStreamDirect` and `KvDirectIo.writeFromStream`: the value has reached stable storage when the future completes.
+
+### Fixed
+
+- Missing, empty or unparsable layout metadata no longer deletes every stored value. It is rewritten through a temp file and the values are kept. A read that keeps failing throws without changing anything.
+- Concurrent writers on one key (two clients, or two `KvDirectIo` instances) no longer share a temp file, which mixed their bytes, or delete each other's.
+- A failed rename no longer deletes the existing value. Temp files are only treated as abandoned after an hour.
+- `fsyncOnClose` flushed through a read-only handle, which Windows refuses with the error swallowed, so nothing was flushed. It now flushes through a writable handle, syncs the directory on POSIX, and uses `F_FULLFSYNC` on Apple platforms. A failed file flush fails the write.
+- A disk error during a write no longer leaves a writer out of credits waiting forever, and the original error replaces `unknown writeId`.
+- An abort sent right after a write opened could overtake it at the router, leaving that key stuck for every later write. Commands for one worker now keep their order, deletes included.
+- Two live subscribers on one key no longer fail the write.
+
 ## 0.4.3
 
 ### Fixed
