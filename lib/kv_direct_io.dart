@@ -7,6 +7,7 @@ import 'hashed_kv_path.dart';
 import 'kv_abort.dart';
 import 'kv_commit.dart';
 import 'kv_exceptions.dart';
+import 'kv_fsync.dart';
 
 /// Caller-isolate disk I/O aligned with production path layout and write semantics.
 class KvDirectIo {
@@ -27,11 +28,14 @@ class KvDirectIo {
     );
   }
 
+  /// Writes [data] to [key]. With [durable], the value has reached stable
+  /// storage when this completes, so it survives a power cut.
   Future<void> writeFromStream(
     String key,
     Stream<List<int>> data, {
     String extension = 'bin',
     bool truncateExisting = true,
+    bool durable = false,
     KvAbortSignal? signal,
   }) async {
     signal?.throwIfAborted();
@@ -46,7 +50,9 @@ class KvDirectIo {
         await _pumpStreamIntoSink(data, sink, signal: signal);
         await sink.flush();
         await sink.close();
+        if (durable) await kvSyncFile(tempFile);
         await kvPublishTempFile(tempFile, targetFile);
+        if (durable) await kvSyncDirectory(targetFile.parent);
       } catch (e) {
         await _closeQuietly(sink);
         if (await tempFile.exists()) {
@@ -62,6 +68,10 @@ class KvDirectIo {
         await _pumpStreamIntoSink(data, sink, signal: signal);
         await sink.flush();
         await sink.close();
+        if (durable) {
+          await kvSyncFile(targetFile);
+          await kvSyncDirectory(targetFile.parent);
+        }
       } catch (e) {
         await _closeQuietly(sink);
         rethrow;

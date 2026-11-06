@@ -129,14 +129,19 @@ The system SHALL delete a key's file if present and complete the caller's `delet
 - **WHEN** a delete is requested while a write is active for the same key
 - **THEN** the delete runs after the active write completes
 
-### Requirement: Optional Best-Effort Fsync On Close
+### Requirement: Durable Writes
 
-The system SHALL support an optional `fsyncOnClose` spawn parameter (default false) that performs a best-effort file flush before acknowledging completed writes.
+The system SHALL offer a per-write `durable` option, and a store-wide `fsyncOnClose` that applies it to every write (default false). A durable write SHALL NOT be acknowledged until its bytes have been flushed to stable storage through a handle able to do so, and SHALL fail if that flush fails. The system SHALL also sync the parent directory after the rename on POSIX platforms, tolerating file systems that refuse.
 
-#### Scenario: Fsync disabled by default
+#### Scenario: Not durable by default
 
-- **WHEN** a write completes with default spawn settings
+- **WHEN** a write completes with default settings
 - **THEN** the write is acknowledged after sink flush and close without an additional file flush
+
+#### Scenario: Durable write
+
+- **WHEN** a write with `durable: true` completes
+- **THEN** its bytes were flushed to stable storage before the rename and before the acknowledgement
 
 ### Requirement: Write Backpressure
 
@@ -213,12 +218,26 @@ When a queued write fails to open, the system SHALL attempt to start the next qu
 
 ### Requirement: Stale Temp File Cleanup
 
-Before starting a truncate write, the system SHALL delete stale `.<writeId>.tmp` files that belong to the target file path.
+Before starting a truncate write, the system SHALL delete `.tmp` siblings of the target file that have not been modified for an hour. Younger siblings SHALL be kept, since they may belong to a write in progress in another client.
 
-#### Scenario: Orphan temp removed before truncate
+#### Scenario: Abandoned temp files exist
 
-- **WHEN** a truncate write opens for a key with orphan temp siblings present
-- **THEN** those stale temp files are removed before the new temp file is created
+- **WHEN** a truncate write starts and temp files from an earlier crash exist for the target
+- **THEN** those older than an hour are removed before the new temp file is created
+
+### Requirement: Single-Step Publish
+
+Each truncate write SHALL use a temp file no other writer uses, and SHALL replace the target only by renaming over it. The target SHALL never be deleted to make way for the rename.
+
+#### Scenario: Two clients write the same key
+
+- **WHEN** two clients write the same key at the same time
+- **THEN** the key holds one writer's complete value afterwards
+
+#### Scenario: Rename can't happen
+
+- **WHEN** the rename fails, for example because a reader holds the target open on Windows
+- **THEN** the write fails and the target keeps its old value
 
 ### Requirement: Storage Introspection
 

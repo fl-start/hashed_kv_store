@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:hashed_kv_store/hashed_kv_store.dart';
 import 'package:hashed_kv_store/kv_commit.dart';
+import 'package:hashed_kv_store/kv_fsync.dart';
 import 'package:hashed_kv_store/kv_layout_migration.dart';
 import 'package:hashed_kv_store/kv_worker_isolate.dart';
 import 'package:path/path.dart' as p;
@@ -1326,6 +1327,75 @@ void main() {
         await dir.delete(recursive: true);
       } catch (_) {}
     }
+  });
+
+  group('durable writes', () {
+    late Directory dir;
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('kv_durable_');
+    });
+
+    tearDown(() async {
+      await dir.delete(recursive: true);
+    });
+
+    test('syncing a file through a write handle succeeds', () async {
+      final file = File(p.join(dir.path, 'value.bin'));
+      await file.writeAsBytes([1, 2, 3]);
+      await kvSyncFile(file);
+      expect(await file.readAsBytes(), equals([1, 2, 3]));
+    });
+
+    test('syncing a missing file reports the failure', () async {
+      await expectLater(
+        kvSyncFile(File(p.join(dir.path, 'nested', 'missing.bin'))),
+        throwsA(isA<FileSystemException>()),
+      );
+    });
+
+    test('syncing a directory succeeds, non-ASCII path included', () async {
+      final nested = await Directory(p.join(dir.path, 'méli-郵便')).create();
+      await kvSyncDirectory(nested);
+      final file = File(p.join(nested.path, 'value.bin'));
+      await file.writeAsBytes([1]);
+      await kvSyncFile(file);
+    });
+
+    test('worker writes publish the value, truncating and appending', () async {
+      final s = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+      await s.writeFromStream('k', Stream.value([1, 2]), durable: true);
+      await s.writeFromStream(
+        'k',
+        Stream.value([3]),
+        durable: true,
+        truncateExisting: false,
+      );
+      expect(await s.readBytes('k'), equals([1, 2, 3]));
+      await s.close();
+    });
+
+    test('direct writes publish the value, truncating and appending', () async {
+      final io = KvDirectIo(rootDirPath: dir.path);
+      await io.writeFromStream('k', Stream.value([1, 2]), durable: true);
+      await io.writeFromStream(
+        'k',
+        Stream.value([3]),
+        durable: true,
+        truncateExisting: false,
+      );
+      expect(await File(io.pathForKey('k')).readAsBytes(), equals([1, 2, 3]));
+    });
+
+    test('fsyncOnClose publishes the value', () async {
+      final s = await MultiIsolateKvStoreClient.spawn(
+        rootDirPath: dir.path,
+        fsyncOnClose: true,
+      );
+      await s.writeFromStream('k', Stream.value([7]));
+      expect(await s.readBytes('k'), equals([7]));
+      await s.close();
+    });
   });
 
   group('commit safety', () {

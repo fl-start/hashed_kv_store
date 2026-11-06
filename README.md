@@ -17,7 +17,7 @@ A SHA256-based key/value store with streaming IO and multi-isolate support for D
 - **Live subscriptions**: Subscribe to writes as they happen (similar to `tail -f`)
 - **No polling**: Push-based notifications to subscribers
 - **Atomic truncate writes**: Overwrites use temp file + rename so readers keep seeing prior content until the write completes
-- **Durability options**: Optional `fsyncOnClose`, configurable flush interval/threshold, and write backpressure
+- **Durability options**: Per-write `durable`, store-wide `fsyncOnClose`, configurable flush interval/threshold, and write backpressure
 
 ## Getting started
 
@@ -216,7 +216,7 @@ Spawns the router and write workers. Returns a client bound to that router.
 - `numWriteWorkers`: Number of write worker isolates to spawn, sharded by key (default: 2)
 - `folderHierarchyLevels`: Folder nesting depth - 0 (root only), 1 (one folder level), or 2 (two folder levels) (default: 1)
 - `writeIdlePurgeDuration`: Write worker idle timeout before purge (default: 60 seconds)
-- `fsyncOnClose`: When true, performs a best-effort file flush before acknowledging writes (default: false)
+- `fsyncOnClose`: When true, makes every write durable (see `durable` on `writeFromStream`) (default: false)
 - `flushThresholdBytes`: Flush sink after chunks of this size (default: 65536)
 - `flushInterval`: Time-based flush interval for live subscribers (default: 100ms)
 - `writeMaxInFlightChunks`: Backpressure window for in-flight chunks; 0 disables (default: 8)
@@ -232,6 +232,7 @@ Streaming write into the KV store via worker isolates.
 - Different keys may be written concurrently across different write workers
 - Folder creation is handled by master folder isolate (centralized)
 - `extension`: File extension without leading dot (e.g., 'eml', 'bin')
+- `durable`: When true, the value has reached stable storage when the future completes, so it survives a power cut. Costs a disk flush per write; use it for data with no other copy. The future fails if the flush fails.
 - `truncateExisting`: If true, overwrites existing file atomically via temp file + rename; otherwise appends directly to the target file. **Append mode is not atomic** — readers may observe partial content while an append is in progress.
 - If an active write fails due to a chunk or commit I/O error, queued writes and deletes for that same `(key, extension)` are failed as well. This avoids leaving the channel in an ambiguous partial state.
 - Each truncate write uses its own uniquely named temp file, and the target is replaced by a single rename: if that fails, the old value stays. Writes from different clients on the same key are last-writer-wins.

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'hashed_kv_path.dart';
 import 'kv_commit.dart';
 import 'kv_exceptions.dart';
+import 'kv_fsync.dart';
 import 'kv_trace.dart';
 
 typedef _Cmd = Map<String, dynamic>;
@@ -16,6 +17,7 @@ class _WriteContext {
   final String ext;
   final File targetFile;
   final File? tempFile;
+  final bool durable;
   DateTime lastFlushAt;
 
   _WriteContext({
@@ -24,6 +26,7 @@ class _WriteContext {
     required this.ext,
     required this.targetFile,
     this.tempFile,
+    required this.durable,
     required this.lastFlushAt,
   });
 }
@@ -32,6 +35,7 @@ class _QueuedWrite {
   final String key;
   final String ext;
   final bool truncate;
+  final bool durable;
   final SendPort replyPort;
   final String? filePath;
   final SendPort? creditPort;
@@ -41,6 +45,7 @@ class _QueuedWrite {
     required this.key,
     required this.ext,
     required this.truncate,
+    required this.durable,
     required this.replyPort,
     required this.writeRequestId,
     this.filePath,
@@ -132,19 +137,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     }
   }
 
-  Future<void> syncFile(File file) async {
-    if (!fsyncOnClose) return;
-    RandomAccessFile? raf;
-    try {
-      raf = await file.open(mode: FileMode.read);
-      await raf.flush();
-    } catch (_) {
-      // Best-effort flush; some platforms reject flush on temp/read handles.
-    } finally {
-      await raf?.close();
-    }
-  }
-
   void notifySubscribers(String key, String ext, List<int> chunk) {
     final subs = subscribers[chanId(key, ext)];
     if (subs == null) return;
@@ -226,6 +218,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     required String key,
     required String ext,
     required bool truncate,
+    required bool durable,
     String? filePath,
   }) async {
     final targetFile = fileFor(key, ext, filePath: filePath);
@@ -239,6 +232,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
         ext: ext,
         targetFile: targetFile,
         tempFile: tempFile,
+        durable: durable,
         lastFlushAt: now,
       );
     }
@@ -248,6 +242,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
       key: key,
       ext: ext,
       targetFile: targetFile,
+      durable: durable,
       lastFlushAt: now,
     );
   }
@@ -256,13 +251,11 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     await ctx.sink.flush();
     await ctx.sink.close();
 
-    if (ctx.tempFile != null) {
-      await syncFile(ctx.tempFile!);
-      await kvPublishTempFile(ctx.tempFile!, ctx.targetFile);
-      await syncFile(ctx.targetFile);
-    } else {
-      await syncFile(ctx.targetFile);
-    }
+    final durable = ctx.durable || fsyncOnClose;
+    final tempFile = ctx.tempFile;
+    if (durable) await kvSyncFile(tempFile ?? ctx.targetFile);
+    if (tempFile != null) await kvPublishTempFile(tempFile, ctx.targetFile);
+    if (durable) await kvSyncDirectory(ctx.targetFile.parent);
   }
 
   Future<void> processPendingDeletes(String k) async {
@@ -318,6 +311,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
         key: next.key,
         ext: next.ext,
         truncate: next.truncate,
+        durable: next.durable,
         filePath: next.filePath,
       );
       writes[newWriteId] = ctx;
@@ -460,6 +454,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
           final key = cmd['key'] as String;
           final ext = cmd['ext'] as String;
           final truncate = cmd['truncate'] as bool? ?? true;
+          final durable = cmd['durable'] as bool? ?? false;
           final replyPort = cmd['replyPort'] as SendPort;
           final filePath = cmd['filePath'] as String?;
           final writeRequestId = cmd['writeRequestId'] as int? ?? 0;
@@ -473,6 +468,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
                   key: key,
                   ext: ext,
                   truncate: truncate,
+                  durable: durable,
                   replyPort: replyPort,
                   writeRequestId: writeRequestId,
                   filePath: filePath,
@@ -490,6 +486,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
               key: key,
               ext: ext,
               truncate: truncate,
+              durable: durable,
               filePath: filePath,
             );
             writes[writeId] = ctx;

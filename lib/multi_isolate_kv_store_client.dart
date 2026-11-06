@@ -249,11 +249,16 @@ class MultiIsolateKvStoreClient {
   }
 
   /// Streaming write into the KV store for [key] with [extension].
+  ///
+  /// With [durable], the value has reached stable storage when this completes,
+  /// so it survives a power cut. Use it for data with no other copy; it costs a
+  /// disk flush per write.
   Future<void> writeFromStream(
     String key,
     Stream<List<int>> data, {
     String extension = 'bin',
     bool truncateExisting = true,
+    bool durable = false,
     KvAbortSignal? signal,
   }) async {
     if (signal?.aborted ?? false) {
@@ -284,6 +289,7 @@ class MultiIsolateKvStoreClient {
       'key': key,
       'ext': extension,
       'truncate': truncateExisting,
+      'durable': durable,
       'replyPort': replyPort.sendPort,
       'writeRequestId': writeRequestId,
       if (creditPort != null) 'creditPort': creditPort.sendPort,
@@ -428,6 +434,7 @@ class MultiIsolateKvStoreClient {
     Stream<List<int>> data, {
     String extension = 'bin',
     bool truncateExisting = true,
+    bool durable = false,
     KvAbortSignal? signal,
   }) async {
     _ensureOpen();
@@ -440,6 +447,7 @@ class MultiIsolateKvStoreClient {
       data,
       extension: extension,
       truncateExisting: truncateExisting,
+      durable: durable,
       signal: signal,
     );
   }
