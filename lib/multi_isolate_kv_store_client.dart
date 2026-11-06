@@ -880,7 +880,16 @@ class MultiIsolateKvStoreClient {
       chunkPort.close();
       rethrow;
     }
-    kvThrowIfError(ack);
+    if (ack['type'] == 'KvNotFoundException') {
+      chunkPort.close();
+      throw KvNotFoundException(key, extension);
+    }
+    try {
+      kvThrowIfError(ack);
+    } catch (_) {
+      chunkPort.close();
+      rethrow;
+    }
 
     final readId = ack['readId'] as int;
     var aborted = false;

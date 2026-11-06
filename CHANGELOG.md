@@ -24,6 +24,7 @@
 - A disk error during a write no longer leaves a writer out of credits waiting forever, and the original error replaces `unknown writeId`.
 - An abort sent right after a write opened could overtake it at the router, leaving that key stuck for every later write. Commands for one worker now keep their order, deletes included.
 - Two live subscribers on one key no longer fail the write.
+- A read with a signal on a missing key threw `KvWriteException`. It now throws `KvNotFoundException`, like every other read.
 
 ## 0.4.3
 

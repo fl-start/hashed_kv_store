@@ -1167,6 +1167,14 @@ void main() {
       await expectLater(queued, throwsA(isA<KvAbortException>()));
     });
 
+    test('a read with a signal reports a missing key as not found', () async {
+      final controller = KvAbortController();
+      await expectLater(
+        store.readBytes('abort:missing', signal: controller.signal),
+        throwsA(isA<KvNotFoundException>()),
+      );
+    });
+
     test('abort read stops worker-side streaming', () async {
       const key = 'abort:read';
       final payload = Uint8List.fromList(List.filled(64 * 1024, 7));
