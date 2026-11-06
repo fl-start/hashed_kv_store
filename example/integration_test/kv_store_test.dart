@@ -9,6 +9,10 @@ import 'package:hashed_kv_store/kv_fsync.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';
 
+/// A stuck test should fail by name: device runs report nothing until they end,
+/// and the integration binding sets no limit of its own.
+const _limit = Timeout(Duration(minutes: 2));
+
 /// On-device integration tests that exercise the multi-isolate store on real
 /// mobile/desktop platforms (Android, iOS, macOS, etc.), covering the isolate
 /// spawn path, streaming file IO, batch reads, deletion, and cancellation.
@@ -54,7 +58,7 @@ void main() {
       bytes.addAll(chunk);
     }
     expect(utf8.decode(bytes), equals('hello device'));
-  });
+  }, timeout: _limit);
 
   testWidgets('readBytes returns the full value', (tester) async {
     const key = 'it:bytes';
@@ -65,7 +69,7 @@ void main() {
     expect(read.length, equals(payload.length));
     expect(read.first, equals(42));
     expect(read.last, equals(42));
-  });
+  }, timeout: _limit);
 
   testWidgets('readBytesAll reads multiple keys concurrently', (tester) async {
     for (var i = 0; i < 5; i++) {
@@ -79,7 +83,7 @@ void main() {
     for (var i = 0; i < 5; i++) {
       expect(results['it:batch:$i'], equals([i, i, i]));
     }
-  });
+  }, timeout: _limit);
 
   testWidgets('delete removes a stored value', (tester) async {
     const key = 'it:delete';
@@ -88,7 +92,7 @@ void main() {
 
     await store.delete(key);
     expect(await store.exists(key), isFalse);
-  });
+  }, timeout: _limit);
 
   testWidgets('abort cancels an in-flight write and preserves prior content',
       (tester) async {
@@ -117,12 +121,12 @@ void main() {
 
     final bytes = await store.readBytes(key, extension: ext);
     expect(utf8.decode(bytes), equals('original'));
-  });
+  }, timeout: _limit);
 
   testWidgets('this device syncs through libc, not the fallback',
       (tester) async {
     expect(await kvCanSyncThroughLibc(rootDir.path), isTrue);
-  }, skip: Platform.isWindows);
+  }, skip: Platform.isWindows, timeout: _limit);
 
   testWidgets('durable writes publish the value on this device',
       (tester) async {
@@ -140,7 +144,7 @@ void main() {
       durable: true,
     );
     expect(await store.readBytes('durable:direct'), equals([4, 5]));
-  });
+  }, timeout: _limit);
 
   testWidgets('concurrent writes to different keys all succeed',
       (tester) async {
@@ -152,5 +156,5 @@ void main() {
     for (var i = 0; i < 10; i++) {
       expect(await store.readBytes('it:concurrent:$i'), equals([i]));
     }
-  });
+  }, timeout: _limit);
 }
