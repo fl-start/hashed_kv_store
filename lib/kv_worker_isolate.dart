@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'hashed_kv_path.dart';
+import 'kv_commit.dart';
 import 'kv_exceptions.dart';
 import 'kv_trace.dart';
 
@@ -207,13 +208,16 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     if (!await parent.exists()) return;
 
     final prefix = '${targetFile.path}.';
+    final cutoff = DateTime.now().subtract(kvStaleTempAge);
     await for (final entity in parent.list()) {
       if (entity is! File) continue;
       final name = entity.path;
       if (name.startsWith(prefix) && name.endsWith('.tmp')) {
         try {
-          await entity.delete();
-        } catch (_) {}
+          if ((await entity.lastModified()).isBefore(cutoff)) {
+            await entity.delete();
+          }
+        } on FileSystemException catch (_) {}
       }
     }
   }
@@ -222,26 +226,15 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     required String key,
     required String ext,
     required bool truncate,
-    required int writeId,
     String? filePath,
   }) async {
     final targetFile = fileFor(key, ext, filePath: filePath);
     final now = DateTime.now();
     if (truncate) {
       await cleanupStaleTempFiles(targetFile);
-      final tempFile = File('${targetFile.path}.$writeId.tmp');
-      // Create eagerly: `openWrite()` starts the open in the IOSink's consumer
-      // constructor and nothing listens to that future until the first chunk
-      // arrives, so an open failure would surface as an uncaught async error
-      // and kill this isolate. Awaiting `create()` keeps the failure inside
-      // the caller's try/catch, which replies with an error instead.
-      await tempFile.create();
-      final sink = tempFile.openWrite();
-      // Write errors after a successful open land on `done`; keep a listener
-      // so they are reported by flush()/close() instead of killing the isolate.
-      unawaited(sink.done.catchError((Object _) {}));
+      final tempFile = File(kvNewTempPath(targetFile.path));
       return _WriteContext(
-        sink: sink,
+        sink: await kvOpenSink(tempFile, mode: FileMode.write),
         key: key,
         ext: ext,
         targetFile: targetFile,
@@ -250,43 +243,13 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
       );
     }
 
-    await targetFile.create();
-    final sink = targetFile.openWrite(mode: FileMode.append);
-    unawaited(sink.done.catchError((Object _) {}));
     return _WriteContext(
-      sink: sink,
+      sink: await kvOpenSink(targetFile, mode: FileMode.append),
       key: key,
       ext: ext,
       targetFile: targetFile,
       lastFlushAt: now,
     );
-  }
-
-  Future<void> publishTempFile(File tempFile, File targetFile) async {
-    FileSystemException? lastError;
-
-    for (var attempt = 0; attempt < 100; attempt++) {
-      try {
-        await tempFile.rename(targetFile.path);
-        return;
-      } on FileSystemException catch (e) {
-        lastError = e;
-      }
-
-      try {
-        if (await targetFile.exists()) {
-          await targetFile.delete();
-        }
-        await tempFile.rename(targetFile.path);
-        return;
-      } on FileSystemException catch (e) {
-        lastError = e;
-        await Future.delayed(const Duration(milliseconds: 10));
-      }
-    }
-
-    throw lastError ??
-        FileSystemException('Failed to publish temp file', tempFile.path);
   }
 
   Future<void> completeWriteContext(_WriteContext ctx) async {
@@ -295,7 +258,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
 
     if (ctx.tempFile != null) {
       await syncFile(ctx.tempFile!);
-      await publishTempFile(ctx.tempFile!, ctx.targetFile);
+      await kvPublishTempFile(ctx.tempFile!, ctx.targetFile);
       await syncFile(ctx.targetFile);
     } else {
       await syncFile(ctx.targetFile);
@@ -355,7 +318,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
         key: next.key,
         ext: next.ext,
         truncate: next.truncate,
-        writeId: newWriteId,
         filePath: next.filePath,
       );
       writes[newWriteId] = ctx;
@@ -528,7 +490,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
               key: key,
               ext: ext,
               truncate: truncate,
-              writeId: writeId,
               filePath: filePath,
             );
             writes[writeId] = ctx;

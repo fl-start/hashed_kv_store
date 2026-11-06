@@ -5,14 +5,13 @@ import 'package:path/path.dart' as p;
 
 import 'hashed_kv_path.dart';
 import 'kv_abort.dart';
+import 'kv_commit.dart';
 import 'kv_exceptions.dart';
 
 /// Caller-isolate disk I/O aligned with production path layout and write semantics.
 class KvDirectIo {
   final String rootDirPath;
   final int folderHierarchyLevels;
-
-  var _nextWriteId = 1;
 
   KvDirectIo({
     required this.rootDirPath,
@@ -41,44 +40,42 @@ class KvDirectIo {
     await Directory(p.dirname(targetFile.path)).create(recursive: true);
 
     if (truncateExisting) {
-      final writeId = _nextWriteId++;
-      final tempFile = File('${targetFile.path}.$writeId.tmp');
-      final sink = tempFile.openWrite();
+      final tempFile = File(kvNewTempPath(targetFile.path));
+      final sink = await kvOpenSink(tempFile, mode: FileMode.write);
       try {
         await _pumpStreamIntoSink(data, sink, signal: signal);
         await sink.flush();
         await sink.close();
-        await _publishTempFile(tempFile, targetFile);
+        await kvPublishTempFile(tempFile, targetFile);
       } catch (e) {
-        try {
-          await sink.flush();
-        } catch (_) {}
-        try {
-          await sink.close();
-        } catch (_) {}
+        await _closeQuietly(sink);
         if (await tempFile.exists()) {
           try {
             await tempFile.delete();
-          } catch (_) {}
+          } on FileSystemException catch (_) {}
         }
         rethrow;
       }
     } else {
-      final sink = targetFile.openWrite(mode: FileMode.append);
+      final sink = await kvOpenSink(targetFile, mode: FileMode.append);
       try {
         await _pumpStreamIntoSink(data, sink, signal: signal);
         await sink.flush();
         await sink.close();
       } catch (e) {
-        try {
-          await sink.flush();
-        } catch (_) {}
-        try {
-          await sink.close();
-        } catch (_) {}
+        await _closeQuietly(sink);
         rethrow;
       }
     }
+  }
+
+  Future<void> _closeQuietly(IOSink sink) async {
+    try {
+      await sink.flush();
+    } catch (_) {}
+    try {
+      await sink.close();
+    } catch (_) {}
   }
 
   Future<void> _pumpStreamIntoSink(
@@ -108,33 +105,6 @@ class KvDirectIo {
       signal?.removeAbortListener(onAbort);
       await input.cancel();
     }
-  }
-
-  Future<void> _publishTempFile(File tempFile, File targetFile) async {
-    FileSystemException? lastError;
-
-    for (var attempt = 0; attempt < 100; attempt++) {
-      try {
-        await tempFile.rename(targetFile.path);
-        return;
-      } on FileSystemException catch (e) {
-        lastError = e;
-      }
-
-      try {
-        if (await targetFile.exists()) {
-          await targetFile.delete();
-        }
-        await tempFile.rename(targetFile.path);
-        return;
-      } on FileSystemException catch (e) {
-        lastError = e;
-        await Future.delayed(const Duration(milliseconds: 10));
-      }
-    }
-
-    throw lastError ??
-        FileSystemException('Failed to publish temp file', tempFile.path);
   }
 
   Stream<List<int>> readStream(

@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:hashed_kv_store/hashed_kv_store.dart';
+import 'package:hashed_kv_store/kv_commit.dart';
 import 'package:hashed_kv_store/kv_layout_migration.dart';
+import 'package:hashed_kv_store/kv_worker_isolate.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -930,6 +933,12 @@ void main() {
 
     final orphan = File('$path.999.tmp');
     await orphan.writeAsString('orphan');
+    await orphan.setLastModified(
+      DateTime.now().subtract(const Duration(hours: 2)),
+    );
+    // Too young to be abandoned: it may be another client's write in progress.
+    final recent = File('$path.998.tmp');
+    await recent.writeAsString('in progress');
 
     await store.writeFromStream(
       key,
@@ -938,6 +947,7 @@ void main() {
     );
 
     expect(await orphan.exists(), isFalse);
+    expect(await recent.exists(), isTrue);
     final bytes = <int>[];
     await for (final chunk in store.readStream(key, extension: ext)) {
       bytes.addAll(chunk);
@@ -1246,59 +1256,173 @@ void main() {
   });
 
   test('queued write drains after open failure in worker queue', () async {
-    const key = 'open:fail:drain';
-    const ext = 'txt';
-
     final dir = await Directory.systemTemp.createTemp('kv_open_fail_queue_');
-    final queueStore = await MultiIsolateKvStoreClient.spawn(
-      rootDirPath: dir.path,
-      numWriteWorkers: 1,
-    );
+    final init = ReceivePort();
+    final control = ReceivePort();
+    await Isolate.spawn(kvWriteWorkerIsolateEntry, [
+      dir.path,
+      init.sendPort,
+      60000,
+      1,
+      0,
+      control.sendPort,
+      false,
+      65536,
+      100,
+    ]);
+    final worker = await init.first as SendPort;
+    final goodPath = p.join(dir.path, 'good.txt');
+
+    Future<Map<dynamic, dynamic>> openWrite(String filePath) {
+      final reply = ReceivePort();
+      worker.send(<String, dynamic>{
+        'type': 'openWrite',
+        'key': 'open:fail:drain',
+        'ext': 'txt',
+        'truncate': true,
+        'replyPort': reply.sendPort,
+        'writeRequestId': 0,
+        'filePath': filePath,
+      });
+      return reply.first.then((value) {
+        reply.close();
+        return value as Map<dynamic, dynamic>;
+      });
+    }
+
+    Future<Map<dynamic, dynamic>> writeEnd(int writeId) {
+      final reply = ReceivePort();
+      worker.send(<String, dynamic>{
+        'type': 'writeEnd',
+        'writeId': writeId,
+        'replyPort': reply.sendPort,
+      });
+      return reply.first.then((value) {
+        reply.close();
+        return value as Map<dynamic, dynamic>;
+      });
+    }
+
     try {
-      final path = queueStore.pathForKey(key, extension: ext);
-
       // w1 holds the channel open, so w2 and w3 queue behind it in the worker.
-      final hold = StreamController<List<int>>();
-      final w1 = queueStore.writeFromStream(key, hold.stream, extension: ext);
-      hold.add(utf8.encode('one'));
-      final w2 = queueStore.writeFromStream(
-        key,
-        Stream.value(utf8.encode('two')),
-        extension: ext,
-      );
-      final w3 = queueStore.writeFromStream(
-        key,
-        Stream.value(utf8.encode('three')),
-        extension: ext,
-      );
+      final w1 = await openWrite(goodPath);
+      final w2 = openWrite(p.join(dir.path, 'no', 'such', 'folder.txt'));
+      final w3 = openWrite(goodPath);
 
-      // The worker writes to `<target>.<writeId>.tmp` and hands out write ids
-      // in queue order, so a directory at the next id's path makes the queued
-      // w2 fail to open with no timing window to lose. w1 is still holding the
-      // channel, so this lands well before w2 starts.
-      final activeTempId = await _activeTempWriteId(path);
-      await Directory('$path.${activeTempId + 1}.tmp').create();
-
-      await hold.close();
-      await w1.timeout(const Duration(seconds: 10));
-      await expectLater(w2, throwsA(isA<KvWriteException>()));
+      expect((await writeEnd(w1['writeId'] as int))['ok'], isTrue);
+      expect(
+        (await w2.timeout(const Duration(seconds: 10)))['error'],
+        isNotNull,
+      );
 
       // The failed open must release the channel so the rest of the queue runs.
-      await w3.timeout(const Duration(seconds: 10));
-      expect(
-        utf8.decode(await queueStore.readBytes(key, extension: ext)),
-        equals('three'),
-      );
+      final opened = await w3.timeout(const Duration(seconds: 10));
+      expect((await writeEnd(opened['writeId'] as int))['ok'], isTrue);
+      expect(await File(goodPath).exists(), isTrue);
     } finally {
-      if (!queueStore.isClosed) {
-        await queueStore.close().timeout(const Duration(seconds: 10));
-      }
-      if (await dir.exists()) {
-        try {
-          await dir.delete(recursive: true);
-        } catch (_) {}
+      worker.send(<String, dynamic>{'type': 'shutdown'});
+      control.close();
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  group('commit safety', () {
+    late Directory dir;
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('kv_commit_');
+    });
+
+    tearDown(() async {
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    Stream<List<int>> slowValue(int fill) async* {
+      for (var i = 0; i < 20; i++) {
+        yield Uint8List(4096)..fillRange(0, 4096, fill);
+        await Future<void>.delayed(const Duration(milliseconds: 2));
       }
     }
+
+    void expectOneWritersValue(Uint8List bytes) {
+      expect(bytes.length, equals(80 * 1024));
+      expect(bytes.every((b) => b == bytes.first), isTrue);
+    }
+
+    test('two clients writing one key each publish a whole value', () async {
+      final a = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+      final b = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+      for (var round = 0; round < 20; round++) {
+        await Future.wait([
+          a.writeFromStream('same', slowValue(1)),
+          b.writeFromStream('same', slowValue(2)),
+        ]);
+        expectOneWritersValue(await a.readBytes('same'));
+      }
+      await a.close();
+      await b.close();
+    });
+
+    test('two direct writers on one key each publish a whole value', () async {
+      for (var round = 0; round < 20; round++) {
+        final a = KvDirectIo(rootDirPath: dir.path);
+        final b = KvDirectIo(rootDirPath: dir.path);
+        await Future.wait([
+          a.writeFromStream('same', slowValue(1)),
+          b.writeFromStream('same', slowValue(2)),
+        ]);
+        expectOneWritersValue(await File(a.pathForKey('same')).readAsBytes());
+      }
+      final leftovers = await dir
+          .list(recursive: true)
+          .where((e) => e.path.endsWith('.tmp'))
+          .toList();
+      expect(leftovers, isEmpty);
+    });
+
+    test('a failed publish keeps the old value and fails fast', () async {
+      final target = File(p.join(dir.path, 'value.bin'));
+      await target.writeAsString('old');
+      final missing = File(p.join(dir.path, 'value.bin.gone.tmp'));
+
+      final sw = Stopwatch()..start();
+      await expectLater(
+        kvPublishTempFile(missing, target),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(sw.elapsed, lessThan(const Duration(milliseconds: 500)));
+      expect(await target.readAsString(), equals('old'));
+    });
+
+    test(
+      'a reader blocking the rename keeps the old value',
+      () async {
+        final s = await MultiIsolateKvStoreClient.spawn(
+          rootDirPath: dir.path,
+          numWriteWorkers: 1,
+        );
+        await s.writeFromStream('held', Stream.value([1]));
+        final path = s.pathForKey('held');
+        final reader = await File(path).open();
+        try {
+          await expectLater(
+            s.writeFromStream('held', Stream.value([2])),
+            throwsA(isA<KvWriteException>()),
+          );
+        } finally {
+          await reader.close();
+        }
+        expect(await File(path).readAsBytes(), equals([1]));
+        await s.writeFromStream('held', Stream.value([3]));
+        expect(await File(path).readAsBytes(), equals([3]));
+        await s.close();
+      },
+      skip: Platform.isWindows ? false : 'POSIX renames over an open file',
+    );
   });
 
   group('layout version migration', () {
@@ -1523,26 +1647,4 @@ void main() {
       }
     });
   });
-}
-
-/// Write id of the temp file an in-flight truncate write is holding open at
-/// [targetPath]. The write must still be open, so exactly one temp file exists.
-Future<int> _activeTempWriteId(String targetPath) async {
-  final parent = Directory(p.dirname(targetPath));
-  final prefix = '$targetPath.';
-  final deadline = DateTime.now().add(const Duration(seconds: 10));
-  while (DateTime.now().isBefore(deadline)) {
-    if (await parent.exists()) {
-      await for (final entity in parent.list()) {
-        if (entity is! File) continue;
-        final name = entity.path;
-        if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
-        final id = name.substring(prefix.length, name.length - '.tmp'.length);
-        final parsed = int.tryParse(id);
-        if (parsed != null) return parsed;
-      }
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 5));
-  }
-  throw StateError('no in-flight temp file for $targetPath');
 }

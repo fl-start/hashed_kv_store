@@ -234,7 +234,8 @@ Streaming write into the KV store via worker isolates.
 - `extension`: File extension without leading dot (e.g., 'eml', 'bin')
 - `truncateExisting`: If true, overwrites existing file atomically via temp file + rename; otherwise appends directly to the target file. **Append mode is not atomic** — readers may observe partial content while an append is in progress.
 - If an active write fails due to a chunk or commit I/O error, queued writes and deletes for that same `(key, extension)` are failed as well. This avoids leaving the channel in an ambiguous partial state.
-- Truncate writes remove stale `.<writeId>.tmp` siblings for the target file before opening a new temp file.
+- Each truncate write uses its own uniquely named temp file, and the target is replaced by a single rename: if that fails, the old value stays. Writes from different clients on the same key are last-writer-wins.
+- Truncate writes remove `.tmp` siblings of the target that haven't been touched for an hour. Younger ones may belong to another client's write.
 
 #### `openReadOnly({required String rootDirPath, ...})`
 
