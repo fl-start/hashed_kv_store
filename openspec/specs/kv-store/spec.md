@@ -131,7 +131,7 @@ The system SHALL delete a key's file if present and complete the caller's `delet
 
 ### Requirement: Durable Writes
 
-The system SHALL offer a per-write `durable` option, and a store-wide `fsyncOnClose` that applies it to every write (default false). A durable write SHALL NOT be acknowledged until its bytes have been flushed to stable storage through a handle able to do so, and SHALL fail if that flush fails. The system SHALL also sync the parent directory after the rename on POSIX platforms, tolerating file systems that refuse.
+The system SHALL offer a per-write `durable` option, and a store-wide `fsyncOnClose` that applies it to every write (default false). A durable write SHALL NOT be acknowledged until its bytes have reached stable storage.
 
 #### Scenario: Not durable by default
 
@@ -142,6 +142,16 @@ The system SHALL offer a per-write `durable` option, and a store-wide `fsyncOnCl
 
 - **WHEN** a write with `durable: true` completes
 - **THEN** its bytes were flushed to stable storage before the rename and before the acknowledgement
+
+#### Scenario: Flush fails
+
+- **WHEN** flushing a durable write's bytes fails
+- **THEN** the write fails and the target keeps its old value
+
+#### Scenario: Rename on POSIX
+
+- **WHEN** a durable write's rename completes on a POSIX platform
+- **THEN** the parent directory is synced as well, tolerating file systems that refuse
 
 ### Requirement: Write Backpressure
 
@@ -284,8 +294,6 @@ The system SHALL write `.hashed_kv_meta.json` under the storage root containing 
 ### Requirement: Layout Mismatch Handling
 
 The system SHALL delete stored values only when the metadata records a `layoutVersion` that differs from the package layout version and `wipeOnLayoutMismatch` is true (default false). Otherwise a recorded mismatch SHALL throw `KvLayoutMismatchException` without modifying stored files.
-
-Metadata that is missing or holds no valid version SHALL be rewritten atomically, keeping stored values. Metadata that can't be read SHALL fail the open with the underlying `FileSystemException`, keeping stored values.
 
 #### Scenario: Files without metadata
 
