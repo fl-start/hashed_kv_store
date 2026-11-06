@@ -1596,6 +1596,14 @@ void main() {
       await dir.delete(recursive: true);
     });
 
+    test(
+      'POSIX platforms sync through libc, not the fallback',
+      () async {
+        expect(await kvCanSyncThroughLibc(dir.path), isTrue);
+      },
+      skip: Platform.isWindows ? 'Windows uses a Dart file handle' : false,
+    );
+
     test('syncing a file through a write handle succeeds', () async {
       final file = File(p.join(dir.path, 'value.bin'));
       await file.writeAsBytes([1, 2, 3]);

@@ -34,6 +34,13 @@ Future<void> kvSyncDirectory(Directory directory) async {
   } on FileSystemException catch (_) {}
 }
 
+/// Whether [path] can be synced through libc here, rather than falling back.
+///
+/// The fallback works silently, so this lets tests prove the real path ran.
+Future<bool> kvCanSyncThroughLibc(String path) {
+  return Isolate.run(() => _posixSync(path, _oReadOnly));
+}
+
 const int _oReadOnly = 0;
 const int _oReadWrite = 2;
 

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hashed_kv_store/hashed_kv_store.dart';
+import 'package:hashed_kv_store/kv_fsync.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -116,6 +117,29 @@ void main() {
 
     final bytes = await store.readBytes(key, extension: ext);
     expect(utf8.decode(bytes), equals('original'));
+  });
+
+  testWidgets('this device syncs through libc, not the fallback',
+      (tester) async {
+    expect(await kvCanSyncThroughLibc(rootDir.path), isTrue);
+  }, skip: Platform.isWindows);
+
+  testWidgets('durable writes publish the value on this device',
+      (tester) async {
+    await store.writeFromStream(
+      'durable:worker',
+      Stream<List<int>>.value(const [1, 2, 3]),
+      durable: true,
+    );
+    expect(await store.readBytes('durable:worker'), equals([1, 2, 3]));
+
+    final direct = KvDirectIo(rootDirPath: rootDir.path);
+    await direct.writeFromStream(
+      'durable:direct',
+      Stream<List<int>>.value(const [4, 5]),
+      durable: true,
+    );
+    expect(await store.readBytes('durable:direct'), equals([4, 5]));
   });
 
   testWidgets('concurrent writes to different keys all succeed',
