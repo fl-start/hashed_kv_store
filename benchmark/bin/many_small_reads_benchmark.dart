@@ -33,7 +33,6 @@ Future<void> main(List<String> args) async {
     rootDirPath: dataRoot.path,
     numWriteWorkers: 2,
     folderHierarchyLevels: 1,
-    writeIdlePurgeDuration: const Duration(days: 1),
   );
 
   final direct = KvDirectIo(rootDirPath: dataRoot.path);

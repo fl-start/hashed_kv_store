@@ -208,14 +208,13 @@ await store.writeFromStream(
 
 ### MultiIsolateKvStoreClient
 
-#### `spawn({required String rootDirPath, int numWriteWorkers = 2, int folderHierarchyLevels = 1, Duration writeIdlePurgeDuration = const Duration(seconds: 60), bool fsyncOnClose = false, int flushThresholdBytes = 65536, Duration flushInterval = const Duration(milliseconds: 100), int writeMaxInFlightChunks = 8, bool wipeOnLayoutMismatch = false})`
+#### `spawn({required String rootDirPath, int numWriteWorkers = 2, int folderHierarchyLevels = 1, bool fsyncOnClose = false, int flushThresholdBytes = 65536, Duration flushInterval = const Duration(milliseconds: 100), int writeMaxInFlightChunks = 8, bool wipeOnLayoutMismatch = false})`
 
 Spawns the router and write workers. Returns a client bound to that router.
 
 - `rootDirPath`: Directory where all KV files are stored (also available as `store.rootDirPath`)
 - `numWriteWorkers`: Number of write worker isolates to spawn, sharded by key (default: 2)
 - `folderHierarchyLevels`: Folder nesting depth - 0 (root only), 1 (one folder level), or 2 (two folder levels) (default: 1)
-- `writeIdlePurgeDuration`: Write worker idle timeout before purge (default: 60 seconds)
 - `fsyncOnClose`: When true, makes every write durable (see `durable` on `writeFromStream`) (default: false)
 - `flushThresholdBytes`: Flush sink after chunks of this size (default: 65536)
 - `flushInterval`: Time-based flush interval for live subscribers (default: 100ms)
@@ -280,12 +279,12 @@ Subscribe to live writes for a key.
 - Returns a `Stream<List<int>>` that emits chunks as they are written to disk
 - Stream completes when the writer finishes
 - No polling - pure push-based notifications
-- Subscriptions are re-registered automatically when a write worker respawns after idle purge
 
 #### `close()`
 
 Shuts down router, worker, and folder isolates. Idempotent.
 
+- Writes whose data has all been sent finish first. Anything else in flight throws `KvStoreClosedException`, and partial values are discarded
 - After close, `writeFromStream`, `delete`, and `subscribeLive` throw `StateError`
 - Direct reads via `readStream` remain available
 
@@ -341,7 +340,6 @@ The package uses a multi-isolate architecture:
   - Truncate writes go to a temp file and are renamed atomically on completion
   - After `openWrite`, chunks flow directly from client to worker (`TransferableTypedData`)
   - Notifies live subscribers as data is written
-  - Idle workers exit and are respawned by the router
   - Deletes are queued behind active/pending writes for the same key
 
 4. **Direct reads**: Reads can be performed from any isolate
@@ -374,6 +372,7 @@ The package uses a multi-isolate architecture:
 - Direct read access allows zero-copy patterns for compute-intensive workloads
 - Live subscriptions work across isolates without polling
 - Missing keys throw `KvNotFoundException`; write failures throw `KvWriteException`
+- A call in flight always finishes. If one of the store's isolates dies, calls in flight throw `KvStoreClosedException` and `isClosed` becomes true, so a new client can be spawned
 
 ## License
 

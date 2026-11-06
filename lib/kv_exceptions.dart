@@ -46,6 +46,18 @@ class KvAbortException implements Exception {
   }
 }
 
+/// Thrown by a call still in flight when its store closes or stops working.
+///
+/// The client reports `isClosed` afterwards, so a new one can be spawned.
+class KvStoreClosedException implements Exception {
+  final String message;
+
+  KvStoreClosedException(this.message);
+
+  @override
+  String toString() => 'KvStoreClosedException: $message';
+}
+
 /// Thrown when a write operation fails in a worker or folder isolate.
 class KvWriteException implements Exception {
   final String message;
@@ -71,12 +83,16 @@ class KvWriteException implements Exception {
   }
 }
 
-void kvSendError(SendPort? port, Object error, [StackTrace? stackTrace]) {
-  port?.send(<String, dynamic>{
+Map<String, dynamic> kvErrorMessage(Object error, [StackTrace? stackTrace]) {
+  return <String, dynamic>{
     'error': error.toString(),
     'type': error.runtimeType.toString(),
     if (stackTrace != null) 'stackTrace': stackTrace.toString(),
-  });
+  };
+}
+
+void kvSendError(SendPort? port, Object error, [StackTrace? stackTrace]) {
+  port?.send(kvErrorMessage(error, stackTrace));
 }
 
 void kvSendOk(SendPort? port, [Map<String, dynamic>? extra]) {
@@ -119,12 +135,15 @@ void kvThrowIfAbort(Map<dynamic, dynamic> response) {
 
 void kvThrowIfError(Map<dynamic, dynamic> response) {
   kvThrowIfAbort(response);
-  final error = response['error'];
-  if (error != null) {
-    throw KvWriteException(
-      error.toString(),
-      type: response['type'] as String?,
-      stackTrace: response['stackTrace'] as String?,
-    );
+  if (response['error'] != null) {
+    throw kvWriteExceptionFrom(response);
   }
+}
+
+KvWriteException kvWriteExceptionFrom(Map<dynamic, dynamic> response) {
+  return KvWriteException(
+    response['error'].toString(),
+    type: response['type'] as String?,
+    stackTrace: response['stackTrace'] as String?,
+  );
 }

@@ -166,19 +166,38 @@ The system SHALL provide `close()` on [MultiIsolateKvStoreClient] to shut down r
 - **WHEN** a caller invokes `close()` on a store client
 - **THEN** subsequent `writeFromStream` and `delete` calls throw `StateError`
 
-### Requirement: Worker Respawn Resilience
+### Requirement: Calls In Flight Always Finish
 
-The system SHALL wait for write workers to become available during respawn and SHALL re-register live subscriptions after a worker respawns.
+Every future and stream the client returns SHALL complete, whatever happens to the store. When the store is closed or one of its isolates dies, calls that can't finish SHALL throw `KvStoreClosedException`, and the client SHALL report `isClosed`, so that a new client can be spawned.
 
-#### Scenario: Delete after worker respawn
+#### Scenario: Close during a write
 
-- **WHEN** a delete is requested after a worker has respawned from idle purge
-- **THEN** the delete future completes successfully
+- **WHEN** `close` is called while a write is still receiving data
+- **THEN** the write throws `KvStoreClosedException` and its temp file is removed
 
-#### Scenario: Live subscription after worker respawn
+#### Scenario: Close after all data was sent
 
-- **WHEN** a live subscription is active across a worker respawn
-- **THEN** the subscriber continues to receive chunks from subsequent writes
+- **WHEN** `close` is called while a write's commit is running
+- **THEN** the commit finishes before the store shuts down
+
+#### Scenario: Isolate death
+
+- **WHEN** a worker, folder, or router isolate exits unexpectedly
+- **THEN** calls in flight throw `KvStoreClosedException` carrying the cause
+
+#### Scenario: Disk error during a write
+
+- **WHEN** writing a chunk fails while the writer is out of credits
+- **THEN** the write throws `KvWriteException` carrying the original error
+
+### Requirement: Router Preserves Order Per Worker
+
+The router SHALL forward commands for one worker in the order it received them, including when a command must first wait for its folder.
+
+#### Scenario: Abort right after open
+
+- **WHEN** a write is aborted immediately after it was sent
+- **THEN** the abort reaches the worker after the open, and the key stays writable
 
 ### Requirement: Write Abort Queue Semantics
 

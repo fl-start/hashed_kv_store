@@ -16,20 +16,61 @@ import 'kv_trace.dart';
 
 export 'kv_exceptions.dart';
 
+/// Reports when the router isolate exits, and the cause when it was a failure.
+class _RouterWatch {
+  _RouterWatch() {
+    // Only an in-flight call should keep the isolate alive, not this port.
+    _port.keepIsolateAlive = false;
+    _port.handler = _onMessage;
+  }
+
+  final _port = RawReceivePort();
+  final _exited = Completer<void>();
+  String? _cause;
+  void Function(String cause)? onFailure;
+
+  SendPort get sendPort => _port.sendPort;
+
+  Future<void> get exited => _exited.future;
+
+  void _onMessage(Object? message) {
+    if (message is Map) {
+      _cause = message['error']?.toString();
+    } else if (message is List) {
+      _cause ??= message.first?.toString();
+    } else {
+      _port.close();
+      if (!_exited.isCompleted) _exited.complete();
+      onFailure?.call(_cause ?? 'The store\'s router isolate exited');
+    }
+  }
+}
+
 /// Public client API for the multi-isolate KV store.
+///
+/// A call in flight always finishes. When the store closes or one of its
+/// isolates dies, it throws [KvStoreClosedException] and the client becomes
+/// closed, so a new one can be spawned.
 class MultiIsolateKvStoreClient {
   final SendPort? _routerPort;
+  final _RouterWatch? _routerWatch;
   final String _rootDirPath;
   final int _folderHierarchyLevels;
   final int _writeMaxInFlightChunks;
   final KvPathCache _pathCache;
   bool _closed = false;
 
+  /// Set once in-flight calls can no longer finish normally.
+  Object? _terminalFailure;
+  final _failureListeners = <void Function(Object failure)>{};
+  final _committing = <Future<void>>{};
+
   static var _nextWriteRequestId = 1;
   static var _nextReadRequestId = 1;
 
   MultiIsolateKvStoreClient._(
     this._routerPort,
+    this._routerWatch,
     this._rootDirPath,
     this._folderHierarchyLevels,
     this._writeMaxInFlightChunks,
@@ -44,6 +85,57 @@ class MultiIsolateKvStoreClient {
 
   /// Whether this client was opened with [openReadOnly] (no write isolates).
   bool get isReadOnly => _routerPort == null;
+
+  /// The router's port, so tests can make its isolate fail. Not for other use.
+  SendPort? get debugRouterPort => _routerPort;
+
+  void _failInFlightCalls(Object failure) {
+    _closed = true;
+    _terminalFailure ??= failure;
+    for (final listener in _failureListeners.toList(growable: false)) {
+      listener(failure);
+    }
+  }
+
+  /// Runs [listener] when in-flight calls can no longer finish normally, now if
+  /// that has already happened. Returns the function that stops listening.
+  void Function() _onFailure(void Function(Object failure) listener) {
+    final failure = _terminalFailure;
+    if (failure != null) {
+      listener(failure);
+      return () {};
+    }
+    _failureListeners.add(listener);
+    return () => _failureListeners.remove(listener);
+  }
+
+  /// The first message on [port], which is closed afterwards. Throws instead if
+  /// [signal] aborts or the store fails first, since no reply would ever come.
+  Future<Map<dynamic, dynamic>> _awaitReply(
+    ReceivePort port, {
+    KvAbortSignal? signal,
+  }) async {
+    final reply = Completer<Map<dynamic, dynamic>>();
+    void fail(Object failure) {
+      if (!reply.isCompleted) reply.completeError(failure);
+    }
+
+    final stopListening = _onFailure(fail);
+    port.first.then(
+      (message) {
+        if (!reply.isCompleted) reply.complete(message as Map);
+      },
+      onError: fail,
+    );
+    try {
+      return signal == null
+          ? await reply.future
+          : await raceWithAbort(reply.future, signal);
+    } finally {
+      stopListening();
+      port.close();
+    }
+  }
 
   void _ensureOpen() {
     if (_closed) {
@@ -114,6 +206,7 @@ class MultiIsolateKvStoreClient {
 
     return MultiIsolateKvStoreClient._(
       null,
+      null,
       rootDirPath,
       folderHierarchyLevels,
       0,
@@ -126,7 +219,6 @@ class MultiIsolateKvStoreClient {
     required String rootDirPath,
     int numWriteWorkers = 2,
     int folderHierarchyLevels = 1,
-    Duration writeIdlePurgeDuration = const Duration(seconds: 60),
     bool fsyncOnClose = false,
     int flushThresholdBytes = 64 * 1024,
     Duration flushInterval = const Duration(milliseconds: 100),
@@ -143,13 +235,6 @@ class MultiIsolateKvStoreClient {
       );
     }
     _validateFolderHierarchyLevels(folderHierarchyLevels);
-    if (writeIdlePurgeDuration.isNegative) {
-      throw ArgumentError.value(
-        writeIdlePurgeDuration,
-        'writeIdlePurgeDuration',
-        'must not be negative',
-      );
-    }
     if (flushThresholdBytes <= 0) {
       throw ArgumentError.value(
         flushThresholdBytes,
@@ -184,28 +269,41 @@ class MultiIsolateKvStoreClient {
       wipeOnLayoutMismatch: wipeOnLayoutMismatch,
     );
 
+    final watch = _RouterWatch();
     final init = ReceivePort();
     await Isolate.spawn(
       kvRouterIsolateEntry,
       [
         rootDirPath,
         init.sendPort,
-        writeIdlePurgeDuration.inMilliseconds,
         numWriteWorkers,
         folderHierarchyLevels,
         fsyncOnClose,
         flushThresholdBytes,
         flushInterval.inMilliseconds,
+        watch.sendPort,
       ],
+      onExit: watch.sendPort,
+      onError: watch.sendPort,
     );
-    final routerPort = await init.first as SendPort;
-    return MultiIsolateKvStoreClient._(
+    final routerPort = await Future.any<Object?>([
+      init.first,
+      watch.exited.then<Object?>((_) {
+        throw KvStoreClosedException('The store failed while starting');
+      }),
+    ]) as SendPort;
+    final client = MultiIsolateKvStoreClient._(
       routerPort,
+      watch,
       rootDirPath,
       folderHierarchyLevels,
       writeMaxInFlightChunks,
       KvPathCache(maxEntries: pathCacheMaxEntries),
     );
+    watch.onFailure = (cause) {
+      client._failInFlightCalls(KvStoreClosedException(cause));
+    };
+    return client;
   }
 
   static void _validateRootDirPath(String rootDirPath) {
@@ -230,6 +328,9 @@ class MultiIsolateKvStoreClient {
 
   /// Shuts down router, worker, and folder isolates. Idempotent.
   ///
+  /// Writes whose data has all been sent finish first. Anything else in flight
+  /// throws [KvStoreClosedException], and partial values are discarded.
+  ///
   /// For read-only clients this only marks the client closed. Direct reads
   /// via [readStream] and [readBytes] remain available until [close].
   Future<void> close() async {
@@ -239,13 +340,17 @@ class MultiIsolateKvStoreClient {
     final routerPort = _routerPort;
     if (routerPort == null) return;
 
+    await Future.wait(_committing.toList(growable: false));
+
     final replyPort = ReceivePort();
     routerPort.send(<String, dynamic>{
       'type': 'shutdown',
       'replyPort': replyPort.sendPort,
     });
-    await replyPort.first;
+    // The router's exit also ends the wait, should it die before replying.
+    await Future.any<Object?>([replyPort.first, _routerWatch!.exited]);
     replyPort.close();
+    _failInFlightCalls(KvStoreClosedException('The store was closed'));
   }
 
   /// Streaming write into the KV store for [key] with [extension].
@@ -295,18 +400,10 @@ class MultiIsolateKvStoreClient {
       if (creditPort != null) 'creditPort': creditPort.sendPort,
     });
 
-    late Map<dynamic, dynamic> ack;
+    final Map<dynamic, dynamic> ack;
     try {
-      if (signal != null) {
-        ack = await raceWithAbort(
-          replyPort.first.then((value) => value as Map<dynamic, dynamic>),
-          signal,
-        );
-      } else {
-        ack = await replyPort.first as Map<dynamic, dynamic>;
-      }
+      ack = await _awaitReply(replyPort, signal: signal);
     } on KvAbortException {
-      replyPort.close();
       _sendAbortWrite(
         routerPort: routerPort,
         key: key,
@@ -316,10 +413,19 @@ class MultiIsolateKvStoreClient {
       // We aborted while awaiting the open ack and never subscribed to the
       // input; drain it so a caller-owned StreamController can close cleanly.
       await _drainAndCancel(data);
+      creditPort?.close();
+      rethrow;
+    } on KvStoreClosedException {
+      await _drainAndCancel(data);
+      creditPort?.close();
       rethrow;
     }
-    replyPort.close();
-    kvThrowIfError(ack);
+    try {
+      kvThrowIfError(ack);
+    } catch (_) {
+      creditPort?.close();
+      rethrow;
+    }
 
     final writeId = ack['writeId'] as int;
     final workerPort = ack['workerPort'] as SendPort;
@@ -334,44 +440,51 @@ class MultiIsolateKvStoreClient {
       'writeId': writeId,
     });
 
-    StreamIterator<dynamic>? creditIterator;
     var credits = _writeMaxInFlightChunks;
-    if (creditPort != null) {
-      creditIterator = StreamIterator<dynamic>(creditPort);
+    Completer<void>? creditWaiter;
+    Object? failure;
+    final input = StreamIterator<List<int>>(data);
+
+    // Anything that ends this write early comes through here. It may arrive
+    // while the loop below waits for the caller's data or for credits, so it
+    // has to wake both.
+    void stop(Object reason) {
+      failure ??= reason;
+      unawaited(input.cancel());
+      creditWaiter?.complete();
+      creditWaiter = null;
     }
 
-    final input = StreamIterator<List<int>>(data);
-    var aborted = false;
-    void onAbort() {
-      aborted = true;
-      input.cancel();
-    }
+    void onAbort() => stop(KvAbortException(signal?.reason));
 
     signal?.onAbort(onAbort);
+    final stopListening = _onFailure(stop);
+    final creditSubscription = creditPort?.listen((message) {
+      if (message is Map) {
+        stop(kvWriteExceptionFrom(message));
+        return;
+      }
+      credits++;
+      creditWaiter?.complete();
+      creditWaiter = null;
+    });
 
     try {
       while (true) {
-        if (aborted) {
-          throw KvAbortException(signal?.reason);
-        }
+        if (failure != null) throw failure!;
         signal?.throwIfAborted();
 
-        if (!await input.moveNext()) {
-          break;
-        }
+        final hasNext = await input.moveNext();
+        if (failure != null) throw failure!;
+        if (!hasNext) break;
         final chunk = input.current;
 
         if (creditPort != null) {
-          while (credits <= 0) {
-            if (aborted) {
-              throw KvAbortException(signal?.reason);
-            }
-            final hasCredit = await creditIterator!.moveNext();
-            if (!hasCredit) {
-              throw StateError('write credit port closed');
-            }
-            credits++;
+          while (credits <= 0 && failure == null) {
+            creditWaiter = Completer<void>();
+            await creditWaiter!.future;
           }
+          if (failure != null) throw failure!;
           credits--;
         }
 
@@ -383,10 +496,6 @@ class MultiIsolateKvStoreClient {
           'chunk': transferable,
         });
       }
-
-      if (aborted) {
-        throw KvAbortException(signal?.reason);
-      }
     } catch (e) {
       _sendAbortWrite(
         routerPort: routerPort,
@@ -397,9 +506,10 @@ class MultiIsolateKvStoreClient {
       );
       rethrow;
     } finally {
+      stopListening();
       signal?.removeAbortListener(onAbort);
       await input.cancel();
-      await creditIterator?.cancel();
+      await creditSubscription?.cancel();
       creditPort?.close();
     }
 
@@ -409,8 +519,15 @@ class MultiIsolateKvStoreClient {
       'writeId': writeId,
       'replyPort': endReply.sendPort,
     });
-    final endAck = await endReply.first as Map;
-    endReply.close();
+    final commit = _awaitReply(endReply);
+    final settled = commit.then<void>((_) {}, onError: (Object _) {});
+    _committing.add(settled);
+    final Map<dynamic, dynamic> endAck;
+    try {
+      endAck = await commit;
+    } finally {
+      _committing.remove(settled);
+    }
     kvThrowIfError(endAck);
     trace?.eventWithMs('write_end_ack', {
       'ext': extension,
@@ -467,12 +584,24 @@ class MultiIsolateKvStoreClient {
       'subscriberPort': recv.sendPort,
     });
 
-    final controller = StreamController<List<int>>();
+    late final StreamController<List<int>> controller;
+    late final void Function() stopListening;
+
+    void finish() {
+      stopListening();
+      recv.close();
+      if (!controller.isClosed) unawaited(controller.close());
+    }
+
+    controller = StreamController<List<int>>(onCancel: finish);
+    stopListening = _onFailure((failure) {
+      if (!controller.isClosed) controller.addError(failure);
+      finish();
+    });
 
     recv.listen((message) {
       if (message == null) {
-        recv.close();
-        controller.close();
+        finish();
       } else if (message is TransferableTypedData) {
         controller.add(message.materialize().asUint8List());
       } else {
@@ -591,7 +720,7 @@ class MultiIsolateKvStoreClient {
     required bool checkExists,
     required KvAbortSignal signal,
   }) async {
-    final bytes = <int>[];
+    final bytes = BytesBuilder(copy: false);
     await for (final chunk in _readStreamRouted(
       rootDirPath,
       key,
@@ -599,9 +728,9 @@ class MultiIsolateKvStoreClient {
       checkExists: checkExists,
       signal: signal,
     )) {
-      bytes.addAll(chunk);
+      bytes.add(chunk);
     }
-    return Uint8List.fromList(bytes);
+    return bytes.takeBytes();
   }
 
   /// Reads many keys concurrently in the caller isolate.
@@ -744,18 +873,13 @@ class MultiIsolateKvStoreClient {
       'replyPort': replyPort.sendPort,
     });
 
-    late Map<dynamic, dynamic> ack;
+    final Map<dynamic, dynamic> ack;
     try {
-      ack = await raceWithAbort(
-        replyPort.first.then((value) => value as Map<dynamic, dynamic>),
-        signal,
-      );
-    } on KvAbortException {
-      replyPort.close();
+      ack = await _awaitReply(replyPort, signal: signal);
+    } catch (_) {
       chunkPort.close();
       rethrow;
     }
-    replyPort.close();
     kvThrowIfError(ack);
 
     final readId = ack['readId'] as int;
@@ -772,6 +896,11 @@ class MultiIsolateKvStoreClient {
     }
 
     signal.onAbort(onAbort);
+    Object? failure;
+    final stopListening = _onFailure((reason) {
+      failure = reason;
+      chunkPort.close();
+    });
 
     try {
       await for (final message in chunkPort) {
@@ -787,6 +916,7 @@ class MultiIsolateKvStoreClient {
         }
       }
     } finally {
+      stopListening();
       signal.removeAbortListener(onAbort);
       chunkPort.close();
     }
@@ -794,6 +924,7 @@ class MultiIsolateKvStoreClient {
     if (aborted) {
       throw KvAbortException(signal.reason);
     }
+    if (failure != null) throw failure!;
   }
 
   /// Subscribes to and immediately cancels [data] so a caller-provided
@@ -846,8 +977,6 @@ class MultiIsolateKvStoreClient {
       'ext': extension,
       'replyPort': replyPort.sendPort,
     });
-    final ack = await replyPort.first as Map;
-    replyPort.close();
-    kvThrowIfError(ack);
+    kvThrowIfError(await _awaitReply(replyPort));
   }
 }

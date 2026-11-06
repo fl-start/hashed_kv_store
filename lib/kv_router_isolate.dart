@@ -1,26 +1,24 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:isolate';
 
 import 'hashed_kv_path.dart';
 import 'kv_exceptions.dart';
+import 'kv_folder_isolate.dart';
 import 'kv_trace.dart';
 import 'kv_worker_isolate.dart';
 
 typedef _Cmd = Map<String, dynamic>;
 
-String _chanId(String key, String ext) => '$key::$ext';
-
 /// Router isolate entry.
 void kvRouterIsolateEntry(List<dynamic> args) async {
   final String rootDirPath = args[0] as String;
   final SendPort initPort = args[1] as SendPort;
-  final int writeIdlePurgeMs = (args.length > 2 ? args[2] as int : 60000);
-  final int numWriteWorkers = (args.length > 3 ? args[3] as int : 2);
-  final int folderHierarchyLevels = (args.length > 4 ? args[4] as int : 1);
-  final bool fsyncOnClose = (args.length > 5 ? args[5] as bool : false);
-  final int flushThresholdBytes = (args.length > 6 ? args[6] as int : 65536);
-  final int flushIntervalMs = (args.length > 7 ? args[7] as int : 100);
+  final int numWriteWorkers = args[2] as int;
+  final int folderHierarchyLevels = args[3] as int;
+  final bool fsyncOnClose = args[4] as bool;
+  final int flushThresholdBytes = args[5] as int;
+  final int flushIntervalMs = args[6] as int;
+  final SendPort lifeline = args[7] as SendPort;
 
   int workerIndexForKey(String key) {
     final digest = HashedKvPath.crockfordBase32ForKey(key);
@@ -31,95 +29,76 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     return hash % numWriteWorkers;
   }
 
-  final writeWorkers = List<SendPort?>.filled(numWriteWorkers, null);
-  final workerWaiters =
-      List<List<Completer<void>>>.generate(numWriteWorkers, (_) => []);
-  final liveSubscriptions = <String, List<SendPort>>{};
+  final writeWorkers = <SendPort>[];
   final folderEnsuresInFlight = <String, Future<void>>{};
+  final shardTails = List<Future<void>>.filled(
+    numWriteWorkers,
+    Future<void>.value(),
+  );
+  final allChildrenExited = Completer<void>();
+  final childCount = numWriteWorkers + 1;
 
   SendPort? folderPort;
   var shuttingDown = false;
+  var childrenExited = 0;
+  String? lastChildError;
 
-  Future<SendPort> getWorkerPort(int idx) async {
-    final port = writeWorkers[idx];
-    if (port != null) return port;
+  List<SendPort> childPorts() => [
+        ...writeWorkers,
+        if (folderPort case final folder?) folder,
+      ];
 
-    final completer = Completer<void>();
-    workerWaiters[idx].add(completer);
-    await completer.future;
-    return writeWorkers[idx]!;
-  }
-
-  void reregisterSubscriptions(int workerIdx) {
-    final port = writeWorkers[workerIdx];
-    if (port == null) return;
-
-    for (final entry in liveSubscriptions.entries) {
-      final parts = entry.key.split('::');
-      if (parts.length != 2) continue;
-      final key = parts[0];
-      final ext = parts[1];
-      if (workerIndexForKey(key) != workerIdx) continue;
-
-      for (final subPort in entry.value) {
-        port.send(<String, dynamic>{
-          'type': 'subscribeLive',
-          'key': key,
-          'ext': ext,
-          'subscriberPort': subPort,
-        });
-      }
+  // A dead isolate discards whatever is sent to it, so nothing would ever
+  // answer the callers still waiting on it. The store can't continue without
+  // it: tell the client, which fails those calls, and take the rest down.
+  void onChildEvent(Object? event) {
+    if (event is List) {
+      lastChildError = event.first?.toString();
+      return;
     }
-  }
-
-  void notifyWorkerReady(int idx) {
-    for (final waiter in workerWaiters[idx]) {
-      if (!waiter.isCompleted) {
-        waiter.complete();
-      }
+    childrenExited++;
+    if (childrenExited == childCount && !allChildrenExited.isCompleted) {
+      allChildrenExited.complete();
     }
-    workerWaiters[idx].clear();
-    reregisterSubscriptions(idx);
+    if (shuttingDown) return;
+
+    shuttingDown = true;
+    lifeline.send(<String, dynamic>{
+      'error': lastChildError ?? 'A store isolate exited unexpectedly',
+    });
+    for (final port in childPorts()) {
+      port.send(<String, dynamic>{'type': 'shutdown'});
+    }
+    Isolate.exit();
   }
 
-  Future<void> spawnWorker(int index) async {
+  final childEvents = ReceivePort()..listen(onChildEvent);
+
+  for (var i = 0; i < numWriteWorkers; i++) {
     final init = ReceivePort();
-    final workerControlPort = ReceivePort();
     await Isolate.spawn(
       kvWriteWorkerIsolateEntry,
       [
         rootDirPath,
         init.sendPort,
-        writeIdlePurgeMs,
         folderHierarchyLevels,
-        index,
-        workerControlPort.sendPort,
+        i,
         fsyncOnClose,
         flushThresholdBytes,
         flushIntervalMs,
       ],
+      onExit: childEvents.sendPort,
+      onError: childEvents.sendPort,
     );
-    writeWorkers[index] = await init.first as SendPort;
-    notifyWorkerReady(index);
-
-    workerControlPort.listen((raw) async {
-      if (raw is! _Cmd) return;
-      if (raw['type'] == 'workerExiting' && raw['index'] == index) {
-        writeWorkers[index] = null;
-        workerControlPort.close();
-        await spawnWorker(index);
-      }
-    });
-  }
-
-  for (var i = 0; i < numWriteWorkers; i++) {
-    await spawnWorker(i);
+    writeWorkers.add(await init.first as SendPort);
   }
 
   final folderInit = ReceivePort();
   await Isolate.spawn(
     kvFolderIsolateEntry,
     [rootDirPath, folderInit.sendPort, folderHierarchyLevels],
+    onExit: childEvents.sendPort,
+    onError: childEvents.sendPort,
   );
   folderPort = await folderInit.first as SendPort;
 
@@ -163,7 +142,6 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     trace?.event('router_open_write', {'ext': ext, 'worker': workerIdx});
 
     try {
-      final workerPort = await getWorkerPort(workerIdx);
       final paths = HashedKvPath.pathsForKey(
         rootDirPath,
         key,
@@ -174,7 +152,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
       trace?.slow('router_ensure_folder', {'ext': ext, 'worker': workerIdx});
 
       cmd['filePath'] = paths.filePath;
-      workerPort.send(cmd);
+      writeWorkers[workerIdx].send(cmd);
       trace?.eventWithMs('router_open_write_forwarded', {
         'ext': ext,
         'worker': workerIdx,
@@ -189,75 +167,30 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     }
   }
 
-  Future<void> handleSubscribeLive(_Cmd cmd) async {
+  void handleOpenRead(_Cmd cmd) {
     final key = cmd['key'] as String;
-    final ext = cmd['ext'] as String;
-    final subPort = cmd['subscriberPort'] as SendPort;
-    final chanKey = _chanId(key, ext);
-
-    liveSubscriptions.putIfAbsent(chanKey, () => <SendPort>[]).add(subPort);
-
-    final workerIdx = workerIndexForKey(key);
-    final workerPort = await getWorkerPort(workerIdx);
-    workerPort.send(cmd);
-  }
-
-  Future<void> handleAbortWrite(_Cmd cmd) async {
-    final key = cmd['key'] as String;
-    final workerIdx = workerIndexForKey(key);
-    try {
-      final workerPort = await getWorkerPort(workerIdx);
-      workerPort.send(cmd);
-    } catch (e, st) {
-      kvSendError(cmd['replyPort'] as SendPort?, e, st);
-    }
-  }
-
-  Future<void> handleOpenRead(_Cmd cmd) async {
-    final key = cmd['key'] as String;
-    final ext = cmd['ext'] as String;
-    final replyPort = cmd['replyPort'] as SendPort;
-    final workerIdx = workerIndexForKey(key);
-
-    try {
-      final workerPort = await getWorkerPort(workerIdx);
-      cmd['filePath'] = HashedKvPath.pathForKey(
-        rootDirPath,
-        key,
-        ext,
-        folderHierarchyLevels,
-      );
-      workerPort.send(cmd);
-    } catch (e, st) {
-      kvSendError(replyPort, e, st);
-    }
-  }
-
-  Future<void> handleCancelRead(_Cmd cmd) async {
-    final key = cmd['key'] as String;
-    final workerIdx = workerIndexForKey(key);
-    try {
-      final workerPort = await getWorkerPort(workerIdx);
-      workerPort.send(cmd);
-    } catch (e, st) {
-      kvSendError(cmd['replyPort'] as SendPort?, e, st);
-    }
-  }
-
-  Future<void> handleDelete(_Cmd cmd) async {
-    final key = cmd['key'] as String;
-    final ext = cmd['ext'] as String;
-    final workerIdx = workerIndexForKey(key);
-
     cmd['filePath'] = HashedKvPath.pathForKey(
       rootDirPath,
       key,
-      ext,
+      cmd['ext'] as String,
       folderHierarchyLevels,
     );
+    writeWorkers[workerIndexForKey(key)].send(cmd);
+  }
 
-    final workerPort = await getWorkerPort(workerIdx);
-    workerPort.send(cmd);
+  void handleDelete(_Cmd cmd) {
+    final key = cmd['key'] as String;
+    cmd['filePath'] = HashedKvPath.pathForKey(
+      rootDirPath,
+      key,
+      cmd['ext'] as String,
+      folderHierarchyLevels,
+    );
+    writeWorkers[workerIndexForKey(key)].send(cmd);
+  }
+
+  void forwardToWorker(_Cmd cmd) {
+    writeWorkers[workerIndexForKey(cmd['key'] as String)].send(cmd);
   }
 
   Future<void> handleShutdown(SendPort replyPort) async {
@@ -267,31 +200,20 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     }
     shuttingDown = true;
 
-    final acks = <Future<void>>[];
-
-    for (final port in writeWorkers) {
-      if (port == null) continue;
-      final reply = ReceivePort();
-      port.send(<String, dynamic>{
-        'type': 'shutdown',
-        'replyPort': reply.sendPort,
-      });
-      acks.add(reply.first.then((_) => reply.close()));
+    for (final port in childPorts()) {
+      port.send(<String, dynamic>{'type': 'shutdown'});
     }
-
-    final folder = folderPort;
-    if (folder != null) {
-      final reply = ReceivePort();
-      folder.send(<String, dynamic>{
-        'type': 'shutdown',
-        'replyPort': reply.sendPort,
-      });
-      acks.add(reply.first.then((_) => reply.close()));
-    }
-
-    await Future.wait(acks);
+    await allChildrenExited.future;
     kvSendOk(replyPort);
     Isolate.exit();
+  }
+
+  // Commands for one worker leave in the order they arrived, even when one has
+  // to wait here for its folder. An abort or delete that overtook the write it
+  // follows would find nothing to act on, and the write would then run anyway.
+  void inShardOrder(_Cmd cmd, FutureOr<void> Function(_Cmd cmd) handler) {
+    final shard = workerIndexForKey(cmd['key'] as String);
+    shardTails[shard] = shardTails[shard].then((_) => handler(cmd));
   }
 
   final routerPort = ReceivePort();
@@ -303,22 +225,18 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
 
     switch (type) {
       case 'openWrite':
-        unawaited(handleOpenWrite(cmd));
+        inShardOrder(cmd, handleOpenWrite);
         break;
       case 'subscribeLive':
-        unawaited(handleSubscribeLive(cmd));
+      case 'abortWrite':
+      case 'cancelRead':
+        inShardOrder(cmd, forwardToWorker);
         break;
       case 'delete':
-        unawaited(handleDelete(cmd));
-        break;
-      case 'abortWrite':
-        unawaited(handleAbortWrite(cmd));
+        inShardOrder(cmd, handleDelete);
         break;
       case 'openRead':
-        unawaited(handleOpenRead(cmd));
-        break;
-      case 'cancelRead':
-        unawaited(handleCancelRead(cmd));
+        inShardOrder(cmd, handleOpenRead);
         break;
       case 'shutdown':
         unawaited(handleShutdown(cmd['replyPort'] as SendPort));
@@ -327,49 +245,4 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
         break;
     }
   });
-}
-
-/// Master folder isolate: handles all directory creation operations.
-void kvFolderIsolateEntry(List<dynamic> args) async {
-  final String rootDirPath = args[0] as String;
-  final SendPort initPort = args[1] as SendPort;
-  final int folderHierarchyLevels = (args.length > 2 ? args[2] as int : 1);
-  final createdFolders = <String>{};
-
-  final cmdPort = ReceivePort();
-  initPort.send(cmdPort.sendPort);
-
-  await for (final raw in cmdPort) {
-    final cmd = raw as _Cmd;
-    final type = cmd['type'] as String;
-
-    if (type == 'shutdown') {
-      final replyPort = cmd['replyPort'] as SendPort?;
-      kvSendOk(replyPort);
-      Isolate.exit();
-    }
-
-    if (type != 'ensureFolder') continue;
-
-    final replyPort = cmd['replyPort'] as SendPort;
-
-    try {
-      final folderPath = cmd.containsKey('folderPath')
-          ? cmd['folderPath'] as String
-          : HashedKvPath.folderPathForKey(
-              rootDirPath,
-              cmd['key'] as String,
-              folderHierarchyLevels,
-            );
-
-      if (!createdFolders.contains(folderPath)) {
-        await Directory(folderPath).create(recursive: true);
-        createdFolders.add(folderPath);
-      }
-
-      kvSendOk(replyPort);
-    } catch (e, st) {
-      kvSendError(replyPort, e, st);
-    }
-  }
 }

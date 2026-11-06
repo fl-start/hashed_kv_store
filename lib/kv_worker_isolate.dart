@@ -89,14 +89,11 @@ List<int> _chunkFromMessage(Object? raw) {
 void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   final String rootDirPath = args[0] as String;
   final SendPort initPort = args[1] as SendPort;
-  final int idlePurgeMs = (args.length > 2 ? args[2] as int : 60000);
-  final int folderHierarchyLevels = (args.length > 3 ? args[3] as int : 1);
-  final int workerIndex = (args.length > 4 ? args[4] as int : 0);
-  final SendPort? routerControlPort =
-      args.length > 5 ? args[5] as SendPort : null;
-  final bool fsyncOnClose = (args.length > 6 ? args[6] as bool : false);
-  final int flushThresholdBytes = (args.length > 7 ? args[7] as int : 65536);
-  final int flushIntervalMs = (args.length > 8 ? args[8] as int : 100);
+  final int folderHierarchyLevels = args[2] as int;
+  final int workerIndex = args[3] as int;
+  final bool fsyncOnClose = args[4] as bool;
+  final int flushThresholdBytes = args[5] as int;
+  final int flushIntervalMs = args[6] as int;
 
   final cmdPort = ReceivePort();
   initPort.send(cmdPort.sendPort);
@@ -109,11 +106,11 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   final creditPortsForWrite = <int, SendPort>{};
   final writeRequestIdForWriteId = <int, int>{};
   final activeReads = <int, _ReadContext>{};
+  // Why a write failed, kept until its writer asks with writeEnd or gives up.
+  final failedWrites = <int, Map<String, dynamic>>{};
 
   var nextWriteId = 1;
   var nextReadId = 1;
-  var anyActivityRecent = true;
-  Timer? idleTimer;
 
   String chanId(String key, String ext) => '$key::$ext';
 
@@ -141,9 +138,9 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     final subs = subscribers[chanId(key, ext)];
     if (subs == null) return;
     final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-    final transferable = TransferableTypedData.fromList([bytes]);
     for (final sp in subs) {
-      sp.send(transferable);
+      // A transferable can only be sent once, so each subscriber gets its own.
+      sp.send(TransferableTypedData.fromList([bytes]));
     }
   }
 
@@ -330,40 +327,8 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     }
   }
 
-  void cancelIdleTimer() {
-    idleTimer?.cancel();
-    idleTimer = null;
-  }
-
-  void scheduleIdleCheckIfNeeded() {
-    final isActive = activeWriteIdForKey.values.any((id) => id != null) ||
-        pendingWritesForKey.values.any((queue) => queue.isNotEmpty) ||
-        pendingDeletesForKey.values.any((queue) => queue.isNotEmpty) ||
-        activeReads.isNotEmpty;
-
-    if (!isActive && !anyActivityRecent) {
-      cancelIdleTimer();
-      idleTimer = Timer(Duration(milliseconds: idlePurgeMs), () {
-        final stillActive =
-            activeWriteIdForKey.values.any((id) => id != null) ||
-                pendingWritesForKey.values.any((queue) => queue.isNotEmpty) ||
-                pendingDeletesForKey.values.any((queue) => queue.isNotEmpty) ||
-                activeReads.isNotEmpty;
-        if (!stillActive) {
-          routerControlPort?.send(<String, dynamic>{
-            'type': 'workerExiting',
-            'index': workerIndex,
-          });
-          Isolate.exit();
-        }
-      });
-    } else {
-      cancelIdleTimer();
-      anyActivityRecent = false;
-    }
-  }
-
   Future<void> abortActiveWrite(int writeId, {SendPort? replyPort}) async {
+    failedWrites.remove(writeId);
     creditPortsForWrite.remove(writeId);
     writeRequestIdForWriteId.remove(writeId);
     final ctx = writes.remove(writeId);
@@ -378,7 +343,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     activeWriteIdForKey[k] = null;
     await processPendingDeletes(k);
     await startQueuedWrite(k);
-    scheduleIdleCheckIfNeeded();
     kvSendAbort(replyPort);
   }
 
@@ -390,6 +354,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     final replyPort = cmd['replyPort'] as SendPort?;
     final k = chanId(key, ext);
 
+    failedWrites.remove(writeId);
     if (writeId != null && writes.containsKey(writeId)) {
       await abortActiveWrite(writeId, replyPort: replyPort);
       return;
@@ -442,11 +407,12 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   await for (final raw in cmdPort) {
     final cmd = raw as _Cmd;
     final type = cmd['type'] as String;
-    anyActivityRecent = true;
 
     switch (type) {
       case 'shutdown':
-        kvSendOk(cmd['replyPort'] as SendPort?);
+        for (final ctx in writes.values) {
+          await cleanupWriteContext(ctx);
+        }
         Isolate.exit();
 
       case 'openWrite':
@@ -474,7 +440,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
                   filePath: filePath,
                   creditPort: cmd['creditPort'] as SendPort?,
                 ));
-            scheduleIdleCheckIfNeeded();
             break;
           }
 
@@ -498,7 +463,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
             kvSendError(replyPort, e, st);
             await startQueuedWrite(k);
           }
-          scheduleIdleCheckIfNeeded();
         }
         break;
 
@@ -524,12 +488,16 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
             await maybeFlush(ctx, chunk.length);
             notifySubscribers(ctx.key, ctx.ext, chunk);
             creditPortsForWrite[writeId]?.send(null);
-          } catch (e) {
-            creditPortsForWrite.remove(writeId);
+          } catch (e, st) {
+            final failure = kvErrorMessage(e, st);
+            failedWrites[writeId] = failure;
+            // A writer out of credits is waiting right here, and no more
+            // credits will come: this is what wakes it.
+            creditPortsForWrite.remove(writeId)?.send(failure);
+            writeRequestIdForWriteId.remove(writeId);
             writes.remove(writeId);
             await cleanupWriteContext(ctx);
             await failChannel(ctx.key, ctx.ext, e);
-            scheduleIdleCheckIfNeeded();
           }
         }
         break;
@@ -541,6 +509,11 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
           creditPortsForWrite.remove(writeId);
           writeRequestIdForWriteId.remove(writeId);
           final ctx = writes.remove(writeId);
+          final failure = failedWrites.remove(writeId);
+          if (failure != null) {
+            replyPort?.send(failure);
+            break;
+          }
           // Late writeEnd after abort is ignored when writeId is unknown.
           if (ctx == null) {
             kvSendError(replyPort, StateError('unknown writeId: $writeId'));
@@ -577,7 +550,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
             await failChannel(ctx.key, ctx.ext, e);
             kvSendError(replyPort, e, st);
           }
-          scheduleIdleCheckIfNeeded();
         }
         break;
 
@@ -640,7 +612,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
             activeReads.remove(readId);
             kvSendError(replyPort, e, st);
           }
-          scheduleIdleCheckIfNeeded();
         }
         break;
 
@@ -668,7 +639,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
                   replyPort: replyPort!,
                   filePath: filePath,
                 ));
-            scheduleIdleCheckIfNeeded();
             break;
           }
 
@@ -678,7 +648,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
           } catch (e, st) {
             kvSendError(replyPort, e, st);
           }
-          scheduleIdleCheckIfNeeded();
         }
         break;
 

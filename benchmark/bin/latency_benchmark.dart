@@ -26,7 +26,6 @@ Future<void> main() async {
     numWriteWorkers: 2,
     folderHierarchyLevels: 1,
     writeMaxInFlightChunks: 8,
-    writeIdlePurgeDuration: const Duration(days: 1),
   );
 
   final direct = KvDirectIo(

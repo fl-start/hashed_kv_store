@@ -8,6 +8,7 @@ import 'package:hashed_kv_store/hashed_kv_store.dart';
 import 'package:hashed_kv_store/kv_commit.dart';
 import 'package:hashed_kv_store/kv_fsync.dart';
 import 'package:hashed_kv_store/kv_layout_migration.dart';
+import 'package:hashed_kv_store/kv_router_isolate.dart';
 import 'package:hashed_kv_store/kv_worker_isolate.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -607,13 +608,12 @@ void main() {
     await badStore.close();
   });
 
-  test('worker respawns after idle purge and accepts new writes', () async {
+  test('store accepts new writes after sitting idle', () async {
     final purgeDir = await Directory.systemTemp.createTemp('hashed_kv_purge_');
     try {
       final purgeStore = await MultiIsolateKvStoreClient.spawn(
         rootDirPath: purgeDir.path,
         numWriteWorkers: 1,
-        writeIdlePurgeDuration: const Duration(milliseconds: 100),
       );
 
       await purgeStore.writeFromStream(
@@ -744,13 +744,6 @@ void main() {
     );
     await expectLater(
       () => MultiIsolateKvStoreClient.spawn(
-        rootDirPath: tempDir.path,
-        writeIdlePurgeDuration: const Duration(milliseconds: -1),
-      ),
-      throwsArgumentError,
-    );
-    await expectLater(
-      () => MultiIsolateKvStoreClient.spawn(
         rootDirPath: '',
       ),
       throwsArgumentError,
@@ -782,13 +775,12 @@ void main() {
     await creditStore.close();
   });
 
-  test('delete completes after worker idle purge respawn', () async {
+  test('delete completes after the store sits idle', () async {
     final purgeDir = await Directory.systemTemp.createTemp('delete_purge_');
     try {
       final purgeStore = await MultiIsolateKvStoreClient.spawn(
         rootDirPath: purgeDir.path,
         numWriteWorkers: 1,
-        writeIdlePurgeDuration: const Duration(milliseconds: 100),
       );
 
       await purgeStore.writeFromStream(
@@ -878,13 +870,12 @@ void main() {
     await fsyncStore.close();
   });
 
-  test('live subscription survives worker respawn', () async {
+  test('live subscription survives the store sitting idle', () async {
     final purgeDir = await Directory.systemTemp.createTemp('live_purge_');
     try {
       final purgeStore = await MultiIsolateKvStoreClient.spawn(
         rootDirPath: purgeDir.path,
         numWriteWorkers: 1,
-        writeIdlePurgeDuration: const Duration(milliseconds: 100),
       );
 
       final received = <List<int>>[];
@@ -1160,7 +1151,8 @@ void main() {
     test('abort during queued openWrite throws KvAbortException', () async {
       const key = 'abort:queued';
       final hold = StreamController<List<int>>();
-      unawaited(store.writeFromStream(key, hold.stream));
+      // Still open when tearDown closes the store, which fails it.
+      unawaited(store.writeFromStream(key, hold.stream).catchError((_) {}));
       hold.add([1]);
       await Future.delayed(const Duration(milliseconds: 50));
 
@@ -1259,14 +1251,11 @@ void main() {
   test('queued write drains after open failure in worker queue', () async {
     final dir = await Directory.systemTemp.createTemp('kv_open_fail_queue_');
     final init = ReceivePort();
-    final control = ReceivePort();
     await Isolate.spawn(kvWriteWorkerIsolateEntry, [
       dir.path,
       init.sendPort,
-      60000,
       1,
       0,
-      control.sendPort,
       false,
       65536,
       100,
@@ -1322,11 +1311,270 @@ void main() {
       expect(await File(goodPath).exists(), isTrue);
     } finally {
       worker.send(<String, dynamic>{'type': 'shutdown'});
-      control.close();
       try {
         await dir.delete(recursive: true);
       } catch (_) {}
     }
+  });
+
+  group('a call in flight always finishes', () {
+    late Directory dir;
+    late MultiIsolateKvStoreClient s;
+    const limit = Duration(seconds: 15);
+
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('kv_finish_');
+      s = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+    });
+
+    tearDown(() async {
+      await s.close().timeout(limit);
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    Future<List<File>> tempFiles() => dir
+        .list(recursive: true)
+        .where((e) => e is File && e.path.endsWith('.tmp'))
+        .cast<File>()
+        .toList();
+
+    Future<void> untilTempExists() async {
+      final deadline = DateTime.now().add(limit);
+      while ((await tempFiles()).isEmpty) {
+        if (DateTime.now().isAfter(deadline)) {
+          throw StateError('the write never opened its temp file');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+
+    test('close during a write throws to the writer and drops the temp',
+        () async {
+      final input = StreamController<List<int>>();
+      final write = s.writeFromStream('k', input.stream);
+      final outcome = expectLater(
+        write,
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      input.add([1]);
+      await untilTempExists();
+
+      await s.close().timeout(limit);
+      await outcome.timeout(limit);
+      expect(await tempFiles(), isEmpty);
+      expect(await File(s.pathForKey('k')).exists(), isFalse);
+    });
+
+    test('close during a write out of credits throws to the writer', () async {
+      final tight = await MultiIsolateKvStoreClient.spawn(
+        rootDirPath: dir.path,
+        writeMaxInFlightChunks: 1,
+      );
+      final input = StreamController<List<int>>();
+      final outcome = expectLater(
+        tight.writeFromStream('k', input.stream),
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      for (var i = 0; i < 50; i++) {
+        input.add(Uint8List(100000));
+      }
+      await untilTempExists();
+      await tight.close().timeout(limit);
+      await outcome.timeout(limit);
+    });
+
+    test('close lets a write finish once its data has been sent', () async {
+      final write = s.writeFromStream('k', Stream.value([1, 2, 3]));
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      await s.close().timeout(limit);
+      try {
+        await write.timeout(limit);
+        expect(await File(s.pathForKey('k')).readAsBytes(), equals([1, 2, 3]));
+      } on KvStoreClosedException {
+        // Close got in before the writer had sent its last chunk.
+        expect(await tempFiles(), isEmpty);
+      }
+    });
+
+    test('close rejects a queued write and a queued delete', () async {
+      final input = StreamController<List<int>>();
+      final active = expectLater(
+        s.writeFromStream('k', input.stream),
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      final queued = expectLater(
+        s.writeFromStream('k', Stream.value([2])),
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      final delete = expectLater(
+        s.delete('k'),
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      input.add([1]);
+      await untilTempExists();
+      await s.close().timeout(limit);
+      await Future.wait([active, queued, delete]).timeout(limit);
+    });
+
+    test('close ends a live subscription', () async {
+      final pending = s.subscribeLive('live');
+      final subscription = expectLater(
+        pending,
+        emitsError(isA<KvStoreClosedException>()),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await s.close().timeout(limit);
+      await subscription.timeout(limit);
+    });
+
+    test(
+      'a disk error mid-write reaches the writer with its real cause',
+      () async {
+        final input = StreamController<List<int>>();
+        final failure = expectLater(
+          s.writeFromStream('k', input.stream),
+          throwsA(
+            isA<KvWriteException>().having(
+              (e) => e.message,
+              'message',
+              isNot(contains('unknown writeId')),
+            ),
+          ),
+        );
+        input.add(Uint8List(70000));
+        await untilTempExists();
+        final temp = (await tempFiles()).single;
+        final lock = await temp.open(mode: FileMode.append);
+        await lock.lock(FileLock.exclusive, 0, 1 << 40);
+        try {
+          for (var i = 0; i < 40; i++) {
+            input.add(Uint8List(70000));
+            await Future<void>.delayed(const Duration(milliseconds: 2));
+          }
+          await failure.timeout(limit);
+        } finally {
+          await lock.close();
+        }
+        unawaited(input.close());
+        await s.writeFromStream('k', Stream.value([9])).timeout(limit);
+        expect(await s.readBytes('k'), equals([9]));
+      },
+      skip: Platform.isWindows ? false : 'Only Windows file locks stop writes',
+    );
+
+    test(
+      'a disk error in a short write reports its real cause at the end',
+      () async {
+        final input = StreamController<List<int>>();
+        final failure = expectLater(
+          s.writeFromStream('k', input.stream),
+          throwsA(
+            isA<KvWriteException>().having(
+              (e) => e.message,
+              'message',
+              isNot(contains('unknown writeId')),
+            ),
+          ),
+        );
+        input.add(Uint8List(70000));
+        await untilTempExists();
+        final temp = (await tempFiles()).single;
+        final lock = await temp.open(mode: FileMode.append);
+        await lock.lock(FileLock.exclusive, 0, 1 << 40);
+        try {
+          input.add(Uint8List(70000));
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          unawaited(input.close());
+          await failure.timeout(limit);
+        } finally {
+          await lock.close();
+        }
+      },
+      skip: Platform.isWindows ? false : 'Only Windows file locks stop writes',
+    );
+
+    test('aborting right after opening leaves the key writable', () async {
+      for (var i = 0; i < 10; i++) {
+        final controller = KvAbortController();
+        final write = s.writeFromStream(
+          'k$i',
+          Stream.value([1]),
+          signal: controller.signal,
+        );
+        controller.abort('changed my mind');
+        await expectLater(write, throwsA(isA<KvAbortException>()));
+        await s.writeFromStream('k$i', Stream.value([2])).timeout(limit);
+        expect(await s.readBytes('k$i'), equals([2]));
+      }
+    });
+
+    test('a delete sent right after a write runs after it', () async {
+      final write = s.writeFromStream('k', Stream.value([1]));
+      final delete = s.delete('k');
+      await Future.wait([write, delete]).timeout(limit);
+      expect(await s.exists('k'), isFalse);
+    });
+
+    test('a dead router fails calls in flight and closes the client', () async {
+      final input = StreamController<List<int>>();
+      final outcome = expectLater(
+        s.writeFromStream('k', input.stream),
+        throwsA(isA<KvStoreClosedException>()),
+      );
+      input.add([1]);
+      await untilTempExists();
+
+      s.debugRouterPort!.send('not a command');
+
+      await outcome.timeout(limit);
+      expect(s.isClosed, isTrue);
+      await s.close().timeout(limit);
+
+      final next = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+      await next.writeFromStream('after', Stream.value([1])).timeout(limit);
+      await next.close();
+    });
+
+    test('a dead worker fails calls in flight through the router', () async {
+      final events = ReceivePort();
+      final init = ReceivePort();
+      await Isolate.spawn(kvRouterIsolateEntry, [
+        dir.path,
+        init.sendPort,
+        1,
+        1,
+        false,
+        65536,
+        100,
+        events.sendPort,
+      ]);
+      final router = await init.first as SendPort;
+      final reply = ReceivePort();
+      router.send(<String, dynamic>{
+        'type': 'openWrite',
+        'key': 'k',
+        'ext': 'bin',
+        'truncate': true,
+        'replyPort': reply.sendPort,
+        'writeRequestId': 1,
+      });
+      final ack = await reply.first as Map;
+      (ack['workerPort'] as SendPort).send('not a command');
+
+      final event = await events.first.timeout(limit) as Map;
+      expect(event['error'], isNotNull);
+    });
+
+    test('two live subscribers both receive a write', () async {
+      final a = s.subscribeLive('k').toList();
+      final b = s.subscribeLive('k').toList();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await s.writeFromStream('k', Stream.value([5])).timeout(limit);
+      expect(await a.timeout(limit), equals([[5]]));
+      expect(await b.timeout(limit), equals([[5]]));
+    });
   });
 
   group('durable writes', () {
