@@ -245,17 +245,34 @@ The system SHALL write `.hashed_kv_meta.json` under the storage root containing 
 
 ### Requirement: Layout Mismatch Handling
 
-When stored layout metadata is missing and the root contains files, or when stored `layoutVersion` does not match the package layout version, the system SHALL wipe all contents under the root (except the root directory itself) before writing fresh metadata, unless `wipeOnLayoutMismatch` is false.
+The system SHALL delete stored values only when the metadata records a `layoutVersion` that differs from the package layout version and `wipeOnLayoutMismatch` is true (default false). Otherwise a recorded mismatch SHALL throw `KvLayoutMismatchException` without modifying stored files.
 
-#### Scenario: Legacy data without metadata
+Metadata that is missing or holds no valid version SHALL be rewritten atomically, keeping stored values. Metadata that can't be read SHALL fail the open with the underlying `FileSystemException`, keeping stored values.
+
+#### Scenario: Files without metadata
 
 - **WHEN** spawn is called on a root with files but no layout metadata
-- **THEN** existing files are removed and fresh metadata is written
+- **THEN** the files are kept and fresh metadata is written
 
-#### Scenario: Opt out of automatic wipe
+#### Scenario: Damaged metadata
 
-- **WHEN** spawn is called with `wipeOnLayoutMismatch: false` and layout versions mismatch
+- **WHEN** spawn is called and the metadata file is empty or not valid JSON
+- **THEN** the files are kept and fresh metadata is written
+
+#### Scenario: Unreadable metadata
+
+- **WHEN** spawn is called and reading the metadata file keeps failing with an I/O error
+- **THEN** spawn throws that error without modifying stored files
+
+#### Scenario: Recorded mismatch
+
+- **WHEN** spawn is called with default settings and the recorded version differs
 - **THEN** spawn throws `KvLayoutMismatchException` without modifying stored files
+
+#### Scenario: Requested wipe
+
+- **WHEN** spawn is called with `wipeOnLayoutMismatch: true` and the recorded version differs
+- **THEN** existing files are removed and fresh metadata is written
 
 ### Requirement: Multi-Isolate Write Architecture
 

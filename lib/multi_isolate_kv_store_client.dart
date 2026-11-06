@@ -94,7 +94,7 @@ class MultiIsolateKvStoreClient {
   static Future<MultiIsolateKvStoreClient> openReadOnly({
     required String rootDirPath,
     int folderHierarchyLevels = 1,
-    bool wipeOnLayoutMismatch = true,
+    bool wipeOnLayoutMismatch = false,
     int pathCacheMaxEntries = 4096,
   }) async {
     _validateRootDirPath(rootDirPath);
@@ -131,7 +131,7 @@ class MultiIsolateKvStoreClient {
     int flushThresholdBytes = 64 * 1024,
     Duration flushInterval = const Duration(milliseconds: 100),
     int writeMaxInFlightChunks = 8,
-    bool wipeOnLayoutMismatch = true,
+    bool wipeOnLayoutMismatch = false,
     int pathCacheMaxEntries = 4096,
   }) async {
     _validateRootDirPath(rootDirPath);

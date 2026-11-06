@@ -208,7 +208,7 @@ await store.writeFromStream(
 
 ### MultiIsolateKvStoreClient
 
-#### `spawn({required String rootDirPath, int numWriteWorkers = 2, int folderHierarchyLevels = 1, Duration writeIdlePurgeDuration = const Duration(seconds: 60), bool fsyncOnClose = false, int flushThresholdBytes = 65536, Duration flushInterval = const Duration(milliseconds: 100), int writeMaxInFlightChunks = 8, bool wipeOnLayoutMismatch = true})`
+#### `spawn({required String rootDirPath, int numWriteWorkers = 2, int folderHierarchyLevels = 1, Duration writeIdlePurgeDuration = const Duration(seconds: 60), bool fsyncOnClose = false, int flushThresholdBytes = 65536, Duration flushInterval = const Duration(milliseconds: 100), int writeMaxInFlightChunks = 8, bool wipeOnLayoutMismatch = false})`
 
 Spawns the router and write workers. Returns a client bound to that router.
 
@@ -220,9 +220,9 @@ Spawns the router and write workers. Returns a client bound to that router.
 - `flushThresholdBytes`: Flush sink after chunks of this size (default: 65536)
 - `flushInterval`: Time-based flush interval for live subscribers (default: 100ms)
 - `writeMaxInFlightChunks`: Backpressure window for in-flight chunks; 0 disables (default: 8)
-- `wipeOnLayoutMismatch`: When true (default), incompatible or legacy on-disk data is deleted on first spawn; set false to throw `KvLayoutMismatchException` instead
+- `wipeOnLayoutMismatch`: When true, a recorded layout version that differs from the package's deletes the stored values on spawn. When false (default), spawn throws `KvLayoutMismatchException` and leaves them in place
 
-On first spawn, the store writes `.hashed_kv_meta.json` under `rootDirPath` with a layout version. If metadata is missing but files exist (legacy installs), or the stored layout version does not match the package, the root contents are wiped automatically before use.
+On first spawn, the store writes `.hashed_kv_meta.json` under `rootDirPath` with a layout version. Metadata that is missing or damaged is rewritten and the stored values are kept. If the file can't be read (for example it is locked), spawn throws the `FileSystemException` and changes nothing.
 
 #### `writeFromStream(String key, Stream<List<int>> data, {String extension = 'bin', bool truncateExisting = true})`
 

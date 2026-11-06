@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:hashed_kv_store/hashed_kv_store.dart';
+import 'package:hashed_kv_store/kv_layout_migration.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -1339,7 +1340,7 @@ void main() {
       }
     });
 
-    test('stale metadata triggers wipe on spawn', () async {
+    test('recorded version mismatch wipes only when asked to', () async {
       final dir = await Directory.systemTemp.createTemp('kv_layout_stale_');
       try {
         await dir.create(recursive: true);
@@ -1353,6 +1354,7 @@ void main() {
         final client = await MultiIsolateKvStoreClient.spawn(
           rootDirPath: dir.path,
           numWriteWorkers: 1,
+          wipeOnLayoutMismatch: true,
         );
         expect(await File(staleKeyPath).exists(), isFalse);
         await client.writeFromStream(
@@ -1371,27 +1373,131 @@ void main() {
       }
     });
 
-    test('legacy files without metadata are wiped on spawn', () async {
-      final dir = await Directory.systemTemp.createTemp('kv_layout_legacy_');
-      try {
-        final legacyFile = File(
-          p.join(
-            dir.path,
-            'ab',
-            'cd',
-            '${'a' * 64}.txt',
-          ),
-        );
-        await legacyFile.parent.create(recursive: true);
-        await legacyFile.writeAsString('legacy');
+    group('values survive metadata that says nothing about them', () {
+      Future<void> expectValuesKept(
+        Future<void> Function(File meta) damage, {
+        bool wipeOnLayoutMismatch = false,
+      }) async {
+        final dir = await Directory.systemTemp.createTemp('kv_layout_keep_');
+        try {
+          final first = await MultiIsolateKvStoreClient.spawn(
+            rootDirPath: dir.path,
+            numWriteWorkers: 1,
+          );
+          await first.writeFromStream('kept', Stream.value(utf8.encode('v')));
+          await first.close();
 
-        final client = await MultiIsolateKvStoreClient.spawn(
+          final meta = File(kvStoreMetaFilePath(dir.path));
+          await damage(meta);
+
+          final second = await MultiIsolateKvStoreClient.spawn(
+            rootDirPath: dir.path,
+            numWriteWorkers: 1,
+            wipeOnLayoutMismatch: wipeOnLayoutMismatch,
+          );
+          expect(utf8.decode(await second.readBytes('kept')), equals('v'));
+          await second.close();
+          expect(
+            jsonDecode(await meta.readAsString()),
+            equals(<String, dynamic>{'layoutVersion': kKvStoreLayoutVersion}),
+          );
+        } finally {
+          await dir.delete(recursive: true);
+        }
+      }
+
+      test('deleted', () => expectValuesKept((meta) => meta.delete()));
+      test('empty', () => expectValuesKept((meta) => meta.writeAsString('')));
+      test(
+        'not JSON',
+        () => expectValuesKept((meta) => meta.writeAsString('{"layoutVer')),
+      );
+      test(
+        'not UTF-8',
+        () => expectValuesKept((meta) => meta.writeAsBytes([0xff, 0xfe, 0xfd])),
+      );
+      test(
+        'no version',
+        () => expectValuesKept((meta) => meta.writeAsString('{}')),
+      );
+      test(
+        'deleted, with wipeOnLayoutMismatch',
+        () => expectValuesKept(
+          (meta) => meta.delete(),
+          wipeOnLayoutMismatch: true,
+        ),
+      );
+    });
+
+    test('unreadable metadata fails the open and keeps every value', () async {
+      final dir = await Directory.systemTemp.createTemp('kv_layout_locked_');
+      try {
+        final first = await MultiIsolateKvStoreClient.spawn(
           rootDirPath: dir.path,
           numWriteWorkers: 1,
         );
-        expect(await legacyFile.exists(), isFalse);
-        expect(await dir.exists(), isTrue);
-        await client.close();
+        await first.writeFromStream('kept', Stream.value(utf8.encode('v')));
+        final valuePath = first.pathForKey('kept');
+        await first.close();
+
+        // A directory at the metadata path can't be read as a file on any
+        // platform, and unlike a lock it behaves the same everywhere.
+        final meta = File(kvStoreMetaFilePath(dir.path));
+        await meta.delete();
+        await Directory(meta.path).create();
+
+        await expectLater(
+          () => MultiIsolateKvStoreClient.spawn(
+            rootDirPath: dir.path,
+            numWriteWorkers: 1,
+            wipeOnLayoutMismatch: true,
+          ),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(await File(valuePath).exists(), isTrue);
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('a mismatch throws by default and keeps every value', () async {
+      final dir = await Directory.systemTemp.createTemp('kv_layout_default_');
+      try {
+        final marker = File(p.join(dir.path, 'marker.txt'));
+        await marker.writeAsString('old');
+        await File(kvStoreMetaFilePath(dir.path)).writeAsString(
+          jsonEncode(<String, dynamic>{'layoutVersion': 0}),
+        );
+
+        await expectLater(
+          () => MultiIsolateKvStoreClient.spawn(
+            rootDirPath: dir.path,
+            numWriteWorkers: 1,
+          ),
+          throwsA(isA<KvLayoutMismatchException>()),
+        );
+        expect(await marker.exists(), isTrue);
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('concurrent opens of a fresh root leave complete metadata', () async {
+      final dir = await Directory.systemTemp.createTemp('kv_layout_race_');
+      try {
+        await Future.wait([
+          for (var i = 0; i < 8; i++)
+            ensureKvStoreLayout(rootDirPath: dir.path),
+        ]);
+        expect(
+          jsonDecode(await File(kvStoreMetaFilePath(dir.path)).readAsString()),
+          equals(<String, dynamic>{'layoutVersion': kKvStoreLayoutVersion}),
+        );
+        final leftovers = await dir
+            .list()
+            .where((e) => e.path.endsWith('.tmp'))
+            .toList();
+        expect(leftovers, isEmpty);
       } finally {
         await dir.delete(recursive: true);
       }
