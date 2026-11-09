@@ -1,13 +1,59 @@
 import 'dart:io';
 import 'dart:math';
 
+import 'package:path/path.dart' as p;
+
 /// How long a temp file can sit untouched before it counts as abandoned.
 ///
 /// A younger one may belong to a write still running in another client or
 /// isolate, which has no other way to say so.
 const Duration kvStaleTempAge = Duration(hours: 1);
 
+/// How often a store looks through its whole root for abandoned temp files.
+const Duration kvSweepInterval = Duration(days: 1);
+
+/// Marks when the root was last swept, so a store opened every launch doesn't
+/// walk every file every time.
+const String kvSweepMarkerFileName = '.hashed_kv_sweep';
+
 final Random _tempNames = Random.secure();
+
+/// Deletes temp files under [rootDirPath] untouched for [kvStaleTempAge].
+///
+/// A crash or a killed app leaves the temp file of the write it interrupted.
+/// Each write cleans up beside its own target, but a key that is never written
+/// again keeps its leftover, so this goes through the whole root at most once
+/// per [kvSweepInterval]. Every failure is ignored: it only frees space.
+Future<void> kvSweepAbandonedTempFiles(String rootDirPath) async {
+  final marker = File(p.join(rootDirPath, kvSweepMarkerFileName));
+  final now = DateTime.now();
+  try {
+    if (now.difference(await marker.lastModified()) < kvSweepInterval) return;
+  } on FileSystemException catch (_) {
+    // Never swept, or the marker can't be read: sweep.
+  }
+  try {
+    await marker.writeAsString('');
+  } on FileSystemException catch (_) {
+    return;
+  }
+
+  final cutoff = now.subtract(kvStaleTempAge);
+  try {
+    final entries = Directory(rootDirPath).list(
+      recursive: true,
+      followLinks: false,
+    );
+    await for (final entity in entries) {
+      if (entity is! File || !entity.path.endsWith('.tmp')) continue;
+      try {
+        if ((await entity.lastModified()).isBefore(cutoff)) {
+          await entity.delete();
+        }
+      } on FileSystemException catch (_) {}
+    }
+  } on FileSystemException catch (_) {}
+}
 
 /// A temp path next to [targetPath] that no other writer is using.
 ///

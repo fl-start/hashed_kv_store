@@ -1819,6 +1819,36 @@ void main() {
       skip: Platform.isWindows ? false : 'POSIX renames over an open file',
     );
 
+    test('opening a store removes old temp files anywhere under the root',
+        () async {
+      final old = File(p.join(dir.path, 'ab', 'cdef.bin.1.x.tmp'));
+      final young = File(p.join(dir.path, 'ab', 'cdef.bin.2.y.tmp'));
+      await old.parent.create(recursive: true);
+      await old.writeAsString('crashed');
+      await old.setLastModified(DateTime.now().subtract(kvStaleTempAge * 2));
+      await young.writeAsString('another client, still writing');
+
+      final s = await MultiIsolateKvStoreClient.spawn(rootDirPath: dir.path);
+      final deadline = DateTime.now().add(const Duration(seconds: 10));
+      while (await old.exists() && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(await old.exists(), isFalse);
+      expect(await young.exists(), isTrue);
+      expect(await s.listStoredPaths(), isEmpty);
+      await s.close();
+
+      // Swept less than a day ago, so the next open leaves this one alone.
+      await old.writeAsString('crashed again');
+      await old.setLastModified(DateTime.now().subtract(kvStaleTempAge * 2));
+      final again = await MultiIsolateKvStoreClient.spawn(
+        rootDirPath: dir.path,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(await old.exists(), isTrue);
+      await again.close();
+    });
+
     test('close waits for a commit running beside the loop', () async {
       final s = await MultiIsolateKvStoreClient.spawn(
         rootDirPath: dir.path,

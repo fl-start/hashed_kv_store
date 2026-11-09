@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'hashed_kv_path.dart';
+import 'kv_commit.dart';
 import 'kv_exceptions.dart';
 import 'kv_trace.dart';
 import 'kv_worker_isolate.dart';
@@ -137,6 +138,9 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
 
   final routerPort = ReceivePort();
   initPort.send(routerPort.sendPort);
+  // In the router, which otherwise only forwards: the listing runs on dart:io's
+  // own threads and nothing waits for it.
+  unawaited(kvSweepAbandonedTempFiles(rootDirPath));
 
   // Every command is forwarded before the next one is read, so commands for a
   // worker reach it in the order they arrived. An abort or delete that

@@ -254,6 +254,11 @@ Before starting a truncate write, the system SHALL delete `.tmp` siblings of the
 - **WHEN** a truncate write starts and temp files from an earlier crash exist for the target
 - **THEN** those older than an hour are removed before the new temp file is created
 
+#### Scenario: Leftovers for keys never written again
+
+- **WHEN** a store is opened and its root has not been swept in the last day
+- **THEN** temp files older than an hour anywhere under the root are removed in the background
+
 ### Requirement: Single-Step Publish
 
 Each truncate write SHALL use a temp file no other writer uses, and SHALL replace the target only by renaming over it. The target SHALL never be deleted to make way for the rename.

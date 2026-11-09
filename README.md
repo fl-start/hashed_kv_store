@@ -235,6 +235,7 @@ Streaming write into the KV store via worker isolates.
 - If an active write fails due to a chunk or commit I/O error, queued writes and deletes for that same `(key, extension)` are failed as well. This avoids leaving the channel in an ambiguous partial state.
 - Each truncate write uses its own uniquely named temp file, and the target is replaced by a single rename: if that fails, the old value stays. Writes from different clients on the same key are last-writer-wins.
 - Truncate writes remove `.tmp` siblings of the target that haven't been touched for an hour. Younger ones may belong to another client's write.
+- Opening a store also removes such temp files anywhere under the root, at most once a day (tracked by `.hashed_kv_sweep`), so a crash's leftovers go even if their key is never written again.
 
 #### `openReadOnly({required String rootDirPath, ...})`
 
