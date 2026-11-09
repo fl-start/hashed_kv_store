@@ -112,8 +112,9 @@ void main() {
   group('folder hierarchy levels', () {
     test('level 0 places file directly under root', () async {
       final temp = await Directory.systemTemp.createTemp('path_h0_');
+      MultiIsolateKvStoreClient? store;
       try {
-        final store = await MultiIsolateKvStoreClient.spawn(
+        store = await MultiIsolateKvStoreClient.spawn(
           rootDirPath: temp.path,
           folderHierarchyLevels: 0,
           numWriteWorkers: 1,
@@ -121,14 +122,17 @@ void main() {
         final path = store.pathForKey('k', extension: 'bin');
         expect(p.dirname(path), equals(temp.path));
       } finally {
+        // Close first: an open store may still be writing under its root.
+        await store?.close();
         await temp.delete(recursive: true);
       }
     });
 
     test('level 2 nests two folders', () async {
       final temp = await Directory.systemTemp.createTemp('path_h2_');
+      MultiIsolateKvStoreClient? store;
       try {
-        final store = await MultiIsolateKvStoreClient.spawn(
+        store = await MultiIsolateKvStoreClient.spawn(
           rootDirPath: temp.path,
           folderHierarchyLevels: 2,
           numWriteWorkers: 1,
@@ -138,6 +142,8 @@ void main() {
         expect(
             relative.split(RegExp(r'[/\\]')).length, greaterThanOrEqualTo(3));
       } finally {
+        // Close first: an open store may still be writing under its root.
+        await store?.close();
         await temp.delete(recursive: true);
       }
     });
