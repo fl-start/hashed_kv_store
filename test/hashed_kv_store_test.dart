@@ -1790,6 +1790,60 @@ void main() {
       },
       skip: Platform.isWindows ? false : 'POSIX renames over an open file',
     );
+
+    test(
+      'a rename waiting on a reader does not hold up other keys',
+      () async {
+        final s = await MultiIsolateKvStoreClient.spawn(
+          rootDirPath: dir.path,
+          numWriteWorkers: 1,
+        );
+        await s.writeFromStream('held', Stream.value([1]));
+        final reader = await File(s.pathForKey('held')).open();
+        final blocked = expectLater(
+          s.writeFromStream('held', Stream.value([2])),
+          throwsA(isA<KvWriteException>()),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        final sw = Stopwatch()..start();
+        await s.writeFromStream('other', Stream.value([3]));
+        expect(sw.elapsed, lessThan(const Duration(milliseconds: 500)));
+
+        await blocked;
+        await reader.close();
+        await s.writeFromStream('held', Stream.value([4]));
+        expect(await s.readBytes('held'), equals([4]));
+        await s.close();
+      },
+      skip: Platform.isWindows ? false : 'POSIX renames over an open file',
+    );
+
+    test('close waits for a commit running beside the loop', () async {
+      final s = await MultiIsolateKvStoreClient.spawn(
+        rootDirPath: dir.path,
+        numWriteWorkers: 1,
+      );
+      final writes = [
+        for (var i = 0; i < 20; i++)
+          s.writeFromStream('k$i', Stream.value([i])),
+      ];
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await s.close();
+      for (var i = 0; i < 20; i++) {
+        try {
+          await writes[i];
+          expect(await File(s.pathForKey('k$i')).readAsBytes(), equals([i]));
+        } on KvStoreClosedException {
+          // Close got in before this one sent its last chunk.
+        }
+      }
+      final leftovers = await dir
+          .list(recursive: true)
+          .where((e) => e.path.endsWith('.tmp'))
+          .toList();
+      expect(leftovers, isEmpty);
+    });
   });
 
   group('layout version migration', () {

@@ -95,6 +95,8 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   final writeRequestIdForWriteId = <int, int>{};
   // Why a write failed, kept until its writer asks with writeEnd or gives up.
   final failedWrites = <int, Map<String, dynamic>>{};
+  // Commits running beside the command loop; see 'writeEnd'.
+  final committing = <Future<void>>{};
 
   var nextWriteId = 1;
 
@@ -313,6 +315,43 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     }
   }
 
+  Future<void> commitWrite(
+    _WriteContext ctx,
+    int writeId,
+    SendPort? replyPort,
+  ) async {
+    final trace = KvTraceWrite.begin(ctx.key);
+    trace?.event('worker_write_end_start', {
+      'ext': ctx.ext,
+      'writeId': writeId,
+      'worker': workerIndex,
+    });
+    try {
+      await completeWriteContext(ctx);
+      endChannel(ctx.key, ctx.ext);
+      kvSendOk(replyPort);
+
+      final k = chanId(ctx.key, ctx.ext);
+      activeWriteIdForKey[k] = null;
+      await processPendingDeletes(k);
+      await startQueuedWrite(k);
+      trace?.eventWithMs('worker_write_end_done', {
+        'ext': ctx.ext,
+        'writeId': writeId,
+        'worker': workerIndex,
+      });
+      trace?.slow('worker_write_end', {
+        'ext': ctx.ext,
+        'writeId': writeId,
+        'worker': workerIndex,
+      });
+    } catch (e, st) {
+      await cleanupWriteContext(ctx);
+      await failChannel(ctx.key, ctx.ext, e);
+      kvSendError(replyPort, e, st);
+    }
+  }
+
   Future<void> abortActiveWrite(int writeId, {SendPort? replyPort}) async {
     failedWrites.remove(writeId);
     creditPortsForWrite.remove(writeId);
@@ -383,6 +422,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
 
     switch (type) {
       case 'shutdown':
+        await Future.wait(committing.toList(growable: false));
         for (final ctx in writes.values) {
           await cleanupWriteContext(ctx);
         }
@@ -493,36 +533,14 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
             break;
           }
 
-          final trace = KvTraceWrite.begin(ctx.key);
-          trace?.event('worker_write_end_start', {
-            'ext': ctx.ext,
-            'writeId': writeId,
-            'worker': workerIndex,
-          });
-          try {
-            await completeWriteContext(ctx);
-            endChannel(ctx.key, ctx.ext);
-            kvSendOk(replyPort);
-
-            final k = chanId(ctx.key, ctx.ext);
-            activeWriteIdForKey[k] = null;
-            await processPendingDeletes(k);
-            await startQueuedWrite(k);
-            trace?.eventWithMs('worker_write_end_done', {
-              'ext': ctx.ext,
-              'writeId': writeId,
-              'worker': workerIndex,
-            });
-            trace?.slow('worker_write_end', {
-              'ext': ctx.ext,
-              'writeId': writeId,
-              'worker': workerIndex,
-            });
-          } catch (e, st) {
-            await cleanupWriteContext(ctx);
-            await failChannel(ctx.key, ctx.ext, e);
-            kvSendError(replyPort, e, st);
-          }
+          // A commit can wait on the disk for a while: a reader holding the
+          // target on Windows makes the rename retry for up to 1.7 seconds.
+          // Writes to other keys shouldn't wait with it, so it runs beside this
+          // loop. Its key stays busy until it ends, so later writes and deletes
+          // for that key still queue behind it.
+          final commit = commitWrite(ctx, writeId, replyPort);
+          committing.add(commit);
+          unawaited(commit.whenComplete(() => committing.remove(commit)));
         }
         break;
 
