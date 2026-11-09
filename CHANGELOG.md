@@ -1,3 +1,23 @@
+## 0.6.0
+
+### Changed
+
+- **Extensions are checked.** One with a path separator, `..`, a control or Windows-reserved character, or a trailing dot or space throws `ArgumentError` before anything touches the disk. One leading dot is still allowed and dropped.
+- Reads with a signal run in the caller isolate like every other read, instead of going through the write worker.
+- The folder isolate is gone: a write creates its value's folder when it finds it missing.
+
+### Added
+
+- Opening a store removes temp files older than an hour anywhere under the root, at most once a day, so a crash's leftovers go even if their key is never written again.
+
+### Fixed
+
+- An extension such as `....//....//x` could put a value outside the root, which Windows then wrote.
+- Once a value's folder was deleted from outside the store, every later write to it failed until the store was reopened.
+- A read with a signal waited behind writes on the same worker, 11-23 ms at the median under 16 writers against 0.3-0.5 ms for a direct read.
+- An abort that arrived while a read waited for its next chunk ended the stream as though the value were complete. It now throws `KvAbortException`.
+- One key's slow commit held up writes to every other key on the worker: 1.6 s for an unrelated write while a Windows reader blocked a rename.
+
 ## 0.5.0
 
 ### Changed

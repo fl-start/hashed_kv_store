@@ -24,7 +24,7 @@ Add this package to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  hashed_kv_store: ^0.5.0
+  hashed_kv_store: ^0.6.0
 ```
 
 ## Usage
