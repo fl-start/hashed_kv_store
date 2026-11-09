@@ -372,6 +372,12 @@ class MultiIsolateKvStoreClient {
       await _drainAndCancel(data);
       throw KvAbortException(signal!.reason);
     }
+    try {
+      HashedKvPath.checkExtension(extension);
+    } on ArgumentError {
+      await _drainAndCancel(data);
+      rethrow;
+    }
     _ensureWriteCapable();
     final routerPort = _routerPort!;
     final trace = KvTraceWrite.begin(key);
@@ -573,6 +579,7 @@ class MultiIsolateKvStoreClient {
     String key, {
     String extension = 'bin',
   }) {
+    HashedKvPath.checkExtension(extension);
     _ensureWriteCapable();
     final routerPort = _routerPort!;
 
@@ -976,6 +983,7 @@ class MultiIsolateKvStoreClient {
   }
 
   Future<void> delete(String key, {String extension = 'bin'}) async {
+    HashedKvPath.checkExtension(extension);
     _ensureWriteCapable();
     final routerPort = _routerPort!;
 

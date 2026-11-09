@@ -1212,20 +1212,20 @@ void main() {
   });
 
   test('open failure is reported and the write worker survives', () async {
-    // `extension` is appended verbatim to the hashed file name, so a value
-    // that is not a legal path component puts the temp file in a directory
-    // that does not exist. The open then fails on every platform.
     final dir = await Directory.systemTemp.createTemp('kv_open_fail_');
     final failStore = await MultiIsolateKvStoreClient.spawn(
       rootDirPath: dir.path,
       numWriteWorkers: 1,
     );
     try {
+      // A plain file where the value's folder belongs: neither the temp file
+      // nor the folder can be created, on any platform.
+      await File(p.dirname(failStore.pathForKey('open:fail:survive')))
+          .writeAsString('in the way');
       await expectLater(
         failStore.writeFromStream(
           'open:fail:survive',
           Stream.value(utf8.encode('nope')),
-          extension: 'a/b',
         ),
         throwsA(isA<KvWriteException>()),
       );
@@ -1516,6 +1516,24 @@ void main() {
         await s.writeFromStream('k$i', Stream.value([2])).timeout(limit);
         expect(await s.readBytes('k$i'), equals([2]));
       }
+    });
+
+    test('a write with an unsafe extension is refused before it starts',
+        () async {
+      final input = StreamController<List<int>>();
+      await expectLater(
+        s.writeFromStream('k', input.stream, extension: '../../evil'),
+        throwsArgumentError,
+      );
+      // The caller's stream was released, so its own close can finish.
+      await input.close().timeout(limit);
+      expect(() => s.pathForKey('k', extension: 'a/b'), throwsArgumentError);
+      await expectLater(s.delete('k', extension: 'a/b'), throwsArgumentError);
+      await expectLater(
+        s.readBytes('k', extension: 'a/b'),
+        throwsArgumentError,
+      );
+      expect(await tempFiles(), isEmpty);
     });
 
     test('a delete sent right after a write runs after it', () async {

@@ -5,6 +5,47 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
+  group('extensions', () {
+    test('a leading dot is dropped', () {
+      expect(
+        HashedKvPath.relativePathForKey('k', '.txt', 0),
+        equals(HashedKvPath.relativePathForKey('k', 'txt', 0)),
+      );
+    });
+
+    test('ordinary extensions are accepted', () {
+      for (final ext in ['', 'bin', 'eml', 'att-3', 'tar.gz', 'p7m', 'JSON']) {
+        HashedKvPath.checkExtension(ext);
+      }
+    });
+
+    test('anything that could leave the value\'s folder is refused', () {
+      for (final ext in [
+        '.',
+        '..',
+        'a/b',
+        r'a\b',
+        '....//....//escaped',
+        'a..b',
+        'c:',
+        'x"',
+        'x?',
+        'x*',
+        'x<',
+        'x|',
+        'x\u0000',
+        'txt.',
+        'txt ',
+      ]) {
+        expect(
+          () => HashedKvPath.relativePathForKey('k', ext, 1),
+          throwsArgumentError,
+          reason: ext,
+        );
+      }
+    });
+  });
+
   group('path layout via client.pathForKey', () {
     late Directory tempDir;
     late MultiIsolateKvStoreClient store;

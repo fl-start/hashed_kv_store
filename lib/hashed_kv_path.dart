@@ -7,6 +7,32 @@ import 'package:path/path.dart' as p;
 class HashedKvPath {
   static const String crockfordBase32Lower = '0123456789abcdefghjkmnpqrstvwxyz';
 
+  static final RegExp _unsafeInExtension = RegExp(r'[/\\:*?"<>|\x00-\x1f]');
+
+  /// Throws [ArgumentError] unless [extension] can only ever name a file
+  /// beside the value: no path separators, no `..`, nothing Windows refuses in
+  /// a file name, and no trailing dot or space. One leading dot is allowed and
+  /// dropped. An empty extension means none.
+  static void checkExtension(String extension) {
+    final ext = _withoutLeadingDot(extension);
+    if (extension.isEmpty) return;
+    if (ext.isEmpty ||
+        ext.contains('..') ||
+        _unsafeInExtension.hasMatch(ext) ||
+        ext.endsWith('.') ||
+        ext.endsWith(' ')) {
+      throw ArgumentError.value(
+        extension,
+        'extension',
+        'must be one file-name part: no path separators, "..", control or '
+            'Windows-reserved characters, and no trailing dot or space',
+      );
+    }
+  }
+
+  static String _withoutLeadingDot(String extension) =>
+      extension.startsWith('.') ? extension.substring(1) : extension;
+
   /// Crockford Base32 encoding of the SHA256 digest for [key].
   static String crockfordBase32ForKey(String key) {
     final digestBytes = sha256.convert(utf8.encode(key)).bytes;
@@ -110,9 +136,10 @@ class HashedKvPath {
     final stem = digestBase32.substring(4, 20);
     final fileStem =
         '${stem.substring(0, 4)}-${stem.substring(4, 8)}-${stem.substring(8, 12)}-${stem.substring(12, 16)}';
+    checkExtension(extension);
     final fileName = extension.isEmpty
         ? fileStem
-        : '$fileStem.$extension'.replaceAll('..', '.');
+        : '$fileStem.${_withoutLeadingDot(extension)}';
 
     if (hierarchyLevels == 0) {
       return fileName;
