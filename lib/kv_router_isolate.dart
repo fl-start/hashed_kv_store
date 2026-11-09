@@ -3,7 +3,6 @@ import 'dart:isolate';
 
 import 'hashed_kv_path.dart';
 import 'kv_exceptions.dart';
-import 'kv_folder_isolate.dart';
 import 'kv_trace.dart';
 import 'kv_worker_isolate.dart';
 
@@ -30,23 +29,14 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   }
 
   final writeWorkers = <SendPort>[];
-  final folderEnsuresInFlight = <String, Future<void>>{};
-  final shardTails = List<Future<void>>.filled(
-    numWriteWorkers,
-    Future<void>.value(),
-  );
   final allChildrenExited = Completer<void>();
-  final childCount = numWriteWorkers + 1;
+  final childCount = numWriteWorkers;
 
-  SendPort? folderPort;
   var shuttingDown = false;
   var childrenExited = 0;
   String? lastChildError;
 
-  List<SendPort> childPorts() => [
-        ...writeWorkers,
-        if (folderPort case final folder?) folder,
-      ];
+  List<SendPort> childPorts() => writeWorkers;
 
   // A dead isolate discards whatever is sent to it, so nothing would ever
   // answer the callers still waiting on it. The store can't continue without
@@ -93,47 +83,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     writeWorkers.add(await init.first as SendPort);
   }
 
-  final folderInit = ReceivePort();
-  await Isolate.spawn(
-    kvFolderIsolateEntry,
-    [rootDirPath, folderInit.sendPort, folderHierarchyLevels],
-    onExit: childEvents.sendPort,
-    onError: childEvents.sendPort,
-  );
-  folderPort = await folderInit.first as SendPort;
-
-  Future<void> ensureFolderOnce(String folderPath) async {
-    final folderReply = ReceivePort();
-    folderPort!.send(<String, dynamic>{
-      'type': 'ensureFolder',
-      'folderPath': folderPath,
-      'replyPort': folderReply.sendPort,
-    });
-    final folderResult = await folderReply.first as Map;
-    folderReply.close();
-
-    if (folderResult.containsKey('error')) {
-      throw StateError(folderResult['error'] as String);
-    }
-  }
-
-  Future<void> ensureFolder(String folderPath) async {
-    final inFlight = folderEnsuresInFlight[folderPath];
-    if (inFlight != null) {
-      await inFlight;
-      return;
-    }
-
-    final future = ensureFolderOnce(folderPath);
-    folderEnsuresInFlight[folderPath] = future;
-    try {
-      await future;
-    } finally {
-      folderEnsuresInFlight.remove(folderPath);
-    }
-  }
-
-  Future<void> handleOpenWrite(_Cmd cmd) async {
+  void handleOpenWrite(_Cmd cmd) {
     final key = cmd['key'] as String;
     final ext = cmd['ext'] as String;
     final replyPort = cmd['replyPort'] as SendPort;
@@ -142,29 +92,17 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     trace?.event('router_open_write', {'ext': ext, 'worker': workerIdx});
 
     try {
-      final paths = HashedKvPath.pathsForKey(
+      cmd['filePath'] = HashedKvPath.pathForKey(
         rootDirPath,
         key,
         ext,
         folderHierarchyLevels,
       );
-      await ensureFolder(paths.folderPath);
-      trace?.slow('router_ensure_folder', {'ext': ext, 'worker': workerIdx});
-
-      cmd['filePath'] = paths.filePath;
-      writeWorkers[workerIdx].send(cmd);
-      trace?.eventWithMs('router_open_write_forwarded', {
-        'ext': ext,
-        'worker': workerIdx,
-      });
     } catch (e, st) {
-      trace?.eventWithMs('router_open_write_failed', {
-        'ext': ext,
-        'worker': workerIdx,
-        'error': e.toString(),
-      });
       kvSendError(replyPort, e, st);
+      return;
     }
+    writeWorkers[workerIdx].send(cmd);
   }
 
   void handleOpenRead(_Cmd cmd) {
@@ -208,35 +146,31 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     Isolate.exit();
   }
 
-  // Commands for one worker leave in the order they arrived, even when one has
-  // to wait here for its folder. An abort or delete that overtook the write it
-  // follows would find nothing to act on, and the write would then run anyway.
-  void inShardOrder(_Cmd cmd, FutureOr<void> Function(_Cmd cmd) handler) {
-    final shard = workerIndexForKey(cmd['key'] as String);
-    shardTails[shard] = shardTails[shard].then((_) => handler(cmd));
-  }
-
   final routerPort = ReceivePort();
   initPort.send(routerPort.sendPort);
 
+  // Every command is forwarded before the next one is read, so commands for a
+  // worker reach it in the order they arrived. An abort or delete that
+  // overtook the write it follows would find nothing to act on, and the write
+  // would then run anyway. Keep these handlers free of awaits.
   routerPort.listen((raw) {
     final cmd = raw as _Cmd;
     final type = cmd['type'] as String;
 
     switch (type) {
       case 'openWrite':
-        inShardOrder(cmd, handleOpenWrite);
+        handleOpenWrite(cmd);
         break;
       case 'subscribeLive':
       case 'abortWrite':
       case 'cancelRead':
-        inShardOrder(cmd, forwardToWorker);
+        forwardToWorker(cmd);
         break;
       case 'delete':
-        inShardOrder(cmd, handleDelete);
+        handleDelete(cmd);
         break;
       case 'openRead':
-        inShardOrder(cmd, handleOpenRead);
+        handleOpenRead(cmd);
         break;
       case 'shutdown':
         unawaited(handleShutdown(cmd['replyPort'] as SendPort));

@@ -58,7 +58,7 @@ class KvStoreClosedException implements Exception {
   String toString() => 'KvStoreClosedException: $message';
 }
 
-/// Thrown when a write operation fails in a worker or folder isolate.
+/// Thrown when a write operation fails in a worker isolate.
 class KvWriteException implements Exception {
   final String message;
   final String? type;

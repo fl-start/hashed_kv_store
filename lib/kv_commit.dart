@@ -45,12 +45,21 @@ Future<void> kvPublishTempFile(File tempFile, File targetFile) async {
 
 /// Opens [file] for writing, reporting a failed open from this call.
 ///
+/// The folder is created when it is missing, whoever removed it. Remembering
+/// which folders were made would go stale the moment one is deleted.
+///
 /// `openWrite()` starts the open in the sink's consumer and nothing listens to
 /// that until the first chunk arrives, so a failure would otherwise surface as
 /// an uncaught async error and kill the isolate. Later write errors land on
 /// `done`; the listener here keeps them for `flush()` and `close()` to report.
 Future<IOSink> kvOpenSink(File file, {required FileMode mode}) async {
-  await file.create(exclusive: mode != FileMode.append);
+  final exclusive = mode != FileMode.append;
+  try {
+    await file.create(exclusive: exclusive);
+  } on PathNotFoundException {
+    await file.parent.create(recursive: true);
+    await file.create(exclusive: exclusive);
+  }
   final sink = file.openWrite(mode: mode);
   sink.done.catchError((Object _) {});
   return sink;

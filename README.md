@@ -10,7 +10,6 @@ A SHA256-based key/value store with streaming IO and multi-isolate support for D
 - **Streaming interfaces**: Both read and write operations use streams for efficient handling of large files
 - **Multi-isolate architecture**: 
   - Router isolate manages multiple write workers
-  - One master folder isolate handles all directory creation (serialized)
   - Write workers are sharded by key with per-key write serialization
   - Different keys can be written concurrently to different write workers
   - Reads can be performed directly from any isolate (including main UI) without going through the router
@@ -229,7 +228,7 @@ Streaming write into the KV store via worker isolates.
 
 - Writes for the same (key, extension) are serialized within a write worker
 - Different keys may be written concurrently across different write workers
-- Folder creation is handled by master folder isolate (centralized)
+- A value's folder is created when a write finds it missing, so folders removed from outside the store come back
 - `extension`: File extension without leading dot (e.g., 'eml', 'bin')
 - `durable`: When true, the value has reached stable storage when the future completes, so it survives a power cut. Costs a disk flush per write; use it for data with no other copy. The future fails if the flush fails.
 - `truncateExisting`: If true, overwrites existing file atomically via temp file + rename; otherwise appends directly to the target file. **Append mode is not atomic** — readers may observe partial content while an append is in progress.
@@ -282,7 +281,7 @@ Subscribe to live writes for a key.
 
 #### `close()`
 
-Shuts down router, worker, and folder isolates. Idempotent.
+Shuts down router and worker isolates. Idempotent.
 
 - Writes whose data has all been sent finish first. Anything else in flight throws `KvStoreClosedException`, and partial values are discarded
 - After close, `writeFromStream`, `delete`, and `subscribeLive` throw `StateError`
@@ -327,14 +326,8 @@ The package uses a multi-isolate architecture:
 
 1. **Router isolate**: Routes commands to appropriate workers
   - Routes writes to write workers (sharded by key hash)
-  - Requests folder creation from master folder isolate
 
-2. **Master folder isolate**: Handles all directory creation
-  - Serializes all directory operations
-  - Caches created folders to minimize syscalls
-  - Ensures all folder paths exist before writes
-
-3. **Write worker isolates**: Handle file I/O with per-key serialization
+2. **Write worker isolates**: Handle file I/O with per-key serialization
   - Sharded by key hash for parallelism across keys
   - Per-key write queue: writes to same (key, ext) are serialized
   - Truncate writes go to a temp file and are renamed atomically on completion
@@ -342,13 +335,13 @@ The package uses a multi-isolate architecture:
   - Notifies live subscribers as data is written
   - Deletes are queued behind active/pending writes for the same key
 
-4. **Direct reads**: Reads can be performed from any isolate
+3. **Direct reads**: Reads can be performed from any isolate
   - Main UI isolate can read directly without blocking
   - Compute isolates can perform concurrent reads
   - Use `pathForKey()` to get file paths for custom I/O operations
   - Use `readStream()` for async streaming reads
 
-5. **Storage layout**: Files are stored based on configured hierarchy level:
+4. **Storage layout**: Files are stored based on configured hierarchy level:
    - **Level 0 (flat)**: `<rootDir>/<cccc-cccc-cccc-cccc>.<extension>`
    - **Level 1 (default)**: `<rootDir>/<cc>/<cccc-cccc-cccc-cccc>.<extension>`
    - **Level 2 (nested)**: `<rootDir>/<cc>/<cc>/<cccc-cccc-cccc-cccc>.<extension>`
@@ -367,7 +360,6 @@ The package uses a multi-isolate architecture:
 - All operations are fully streaming - no buffering of entire files in memory
 - Writes for the same (key, extension) are serialized within their write worker
 - Different keys can be written concurrently to different write workers
-- All folder operations are centralized for simplicity and consistency
 - Reads are fully decoupled from the router and can be done from any isolate
 - Direct read access allows zero-copy patterns for compute-intensive workloads
 - Live subscriptions work across isolates without polling

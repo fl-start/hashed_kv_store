@@ -83,14 +83,14 @@ The system SHALL allow different keys to be written concurrently when routed to 
 - **WHEN** writes to two different keys are in progress
 - **THEN** one key's write may complete before the other without waiting for unrelated keys
 
-### Requirement: Centralized Folder Creation
+### Requirement: Folders Created On Demand
 
-The system SHALL serialize all directory creation through a single master folder isolate.
+The system SHALL create a value's folder when a write finds it missing, including when it was removed after an earlier write.
 
-#### Scenario: Folder exists before write
+#### Scenario: Folder removed from outside
 
-- **WHEN** a write is opened for a key
-- **THEN** the required parent directories exist before file I/O begins
+- **WHEN** a value's folder is deleted by something other than the store and the key is written again
+- **THEN** the folder is recreated and the write succeeds
 
 ### Requirement: Direct Read Access
 
@@ -169,7 +169,7 @@ The system SHALL limit in-flight write chunks per session using a configurable c
 
 ### Requirement: Client Lifecycle
 
-The system SHALL provide `close()` on [MultiIsolateKvStoreClient] to shut down router, worker, and folder isolates. After close, write, delete, and subscribe operations SHALL fail fast.
+The system SHALL provide `close()` on [MultiIsolateKvStoreClient] to shut down router and worker isolates. After close, write, delete, and subscribe operations SHALL fail fast.
 
 #### Scenario: Close shuts down isolates
 
@@ -322,7 +322,7 @@ The system SHALL delete stored values only when the metadata records a `layoutVe
 
 ### Requirement: Multi-Isolate Write Architecture
 
-The system SHALL use a router isolate, a master folder isolate, and a configurable pool of write worker isolates sharded by key.
+The system SHALL use a router isolate and a configurable pool of write worker isolates sharded by key.
 
 #### Scenario: Spawn store
 

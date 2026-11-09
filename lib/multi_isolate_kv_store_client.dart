@@ -326,7 +326,7 @@ class MultiIsolateKvStoreClient {
     }
   }
 
-  /// Shuts down router, worker, and folder isolates. Idempotent.
+  /// Shuts down router and worker isolates. Idempotent.
   ///
   /// Writes whose data has all been sent finish first. Anything else in flight
   /// throws [KvStoreClosedException], and partial values are discarded.

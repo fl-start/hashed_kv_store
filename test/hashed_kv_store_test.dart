@@ -1304,7 +1304,9 @@ void main() {
     try {
       // w1 holds the channel open, so w2 and w3 queue behind it in the worker.
       final w1 = await openWrite(goodPath);
-      final w2 = openWrite(p.join(dir.path, 'no', 'such', 'folder.txt'));
+      // A plain file where w2's folder belongs, so its open can't succeed.
+      await File(p.join(dir.path, 'blocked')).writeAsString('in the way');
+      final w2 = openWrite(p.join(dir.path, 'blocked', 'value.txt'));
       final w3 = openWrite(goodPath);
 
       expect((await writeEnd(w1['writeId'] as int))['ok'], isTrue);
@@ -1534,6 +1536,19 @@ void main() {
         throwsArgumentError,
       );
       expect(await tempFiles(), isEmpty);
+    });
+
+    test('a value\'s folder removed from outside is recreated', () async {
+      await s.writeFromStream('k', Stream.value([1]));
+      await Directory(p.dirname(s.pathForKey('k'))).delete(recursive: true);
+      await s.writeFromStream('k', Stream.value([2])).timeout(limit);
+      expect(await s.readBytes('k'), equals([2]));
+
+      final io = KvDirectIo(rootDirPath: dir.path);
+      await Directory(p.dirname(io.pathForKey('d'))).create(recursive: true);
+      await Directory(p.dirname(io.pathForKey('d'))).delete(recursive: true);
+      await io.writeFromStream('d', Stream.value([3]));
+      expect(await File(io.pathForKey('d')).readAsBytes(), equals([3]));
     });
 
     test('a delete sent right after a write runs after it', () async {

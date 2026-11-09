@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:path/path.dart' as p;
-
 import 'hashed_kv_path.dart';
 import 'kv_abort.dart';
 import 'kv_commit.dart';
@@ -41,7 +39,6 @@ class KvDirectIo {
     signal?.throwIfAborted();
 
     final targetFile = File(pathForKey(key, extension: extension));
-    await Directory(p.dirname(targetFile.path)).create(recursive: true);
 
     if (truncateExisting) {
       final tempFile = File(kvNewTempPath(targetFile.path));
