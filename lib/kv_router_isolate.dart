@@ -34,6 +34,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   final childCount = numWriteWorkers;
 
   var shuttingDown = false;
+  Future<void> sweep = Future<void>.value();
   var childrenExited = 0;
   String? lastChildError;
 
@@ -132,6 +133,8 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
       port.send(<String, dynamic>{'type': 'shutdown'});
     }
     await allChildrenExited.future;
+    // A caller deleting the root right after close must not find it held open.
+    await sweep;
     kvSendOk(replyPort);
     Isolate.exit();
   }
@@ -139,8 +142,11 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   final routerPort = ReceivePort();
   initPort.send(routerPort.sendPort);
   // In the router, which otherwise only forwards: the listing runs on dart:io's
-  // own threads and nothing waits for it.
-  unawaited(kvSweepAbandonedTempFiles(rootDirPath));
+  // own threads and nothing waits for it except shutdown.
+  sweep = kvSweepAbandonedTempFiles(
+    rootDirPath,
+    shouldStop: () => shuttingDown,
+  );
 
   // Every command is forwarded before the next one is read, so commands for a
   // worker reach it in the order they arrived. An abort or delete that

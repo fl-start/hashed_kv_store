@@ -24,7 +24,13 @@ final Random _tempNames = Random.secure();
 /// Each write cleans up beside its own target, but a key that is never written
 /// again keeps its leftover, so this goes through the whole root at most once
 /// per [kvSweepInterval]. Every failure is ignored: it only frees space.
-Future<void> kvSweepAbandonedTempFiles(String rootDirPath) async {
+///
+/// It stops soon after [shouldStop] returns true. The listing holds the
+/// folders open, and Windows can't delete a folder that is open.
+Future<void> kvSweepAbandonedTempFiles(
+  String rootDirPath, {
+  bool Function()? shouldStop,
+}) async {
   final marker = File(p.join(rootDirPath, kvSweepMarkerFileName));
   final now = DateTime.now();
   try {
@@ -45,6 +51,7 @@ Future<void> kvSweepAbandonedTempFiles(String rootDirPath) async {
       followLinks: false,
     );
     await for (final entity in entries) {
+      if (shouldStop?.call() ?? false) return;
       if (entity is! File || !entity.path.endsWith('.tmp')) continue;
       try {
         if ((await entity.lastModified()).isBefore(cutoff)) {

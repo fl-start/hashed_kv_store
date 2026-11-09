@@ -1849,6 +1849,20 @@ void main() {
       await again.close();
     });
 
+    test('a store\'s root can be deleted as soon as close returns', () async {
+      for (var round = 0; round < 5; round++) {
+        final root = Directory(p.join(dir.path, 'root$round'));
+        for (var i = 0; i < 3000; i++) {
+          final f = File(p.join(root.path, '${i % 64}', 'v$i.bin'));
+          if (i < 64) await f.parent.create(recursive: true);
+          await f.writeAsBytes(const [1]);
+        }
+        final s = await MultiIsolateKvStoreClient.spawn(rootDirPath: root.path);
+        await s.close();
+        await root.delete(recursive: true);
+      }
+    });
+
     test('close waits for a commit running beside the loop', () async {
       final s = await MultiIsolateKvStoreClient.spawn(
         rootDirPath: dir.path,
