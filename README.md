@@ -297,7 +297,7 @@ Caller-isolate write with the same atomic truncate semantics as worker writes. A
 
 #### `readBytes(..., {KvAbortSignal? signal})` / `readStream(..., {KvAbortSignal? signal})`
 
-When `signal` is non-null on a spawned client, reads are routed through a worker (`openRead` / `cancelRead`) so cancellation stops worker-side streaming. Without `signal`, reads remain direct in the caller isolate.
+Reads always run in the caller isolate. Aborting `signal` stops the read where it is and throws `KvAbortException`.
 
 #### `delete(String key, {String extension = 'bin'})`
 

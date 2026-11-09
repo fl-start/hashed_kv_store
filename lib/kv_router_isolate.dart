@@ -105,17 +105,6 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     writeWorkers[workerIdx].send(cmd);
   }
 
-  void handleOpenRead(_Cmd cmd) {
-    final key = cmd['key'] as String;
-    cmd['filePath'] = HashedKvPath.pathForKey(
-      rootDirPath,
-      key,
-      cmd['ext'] as String,
-      folderHierarchyLevels,
-    );
-    writeWorkers[workerIndexForKey(key)].send(cmd);
-  }
-
   void handleDelete(_Cmd cmd) {
     final key = cmd['key'] as String;
     cmd['filePath'] = HashedKvPath.pathForKey(
@@ -163,14 +152,10 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
         break;
       case 'subscribeLive':
       case 'abortWrite':
-      case 'cancelRead':
         forwardToWorker(cmd);
         break;
       case 'delete':
         handleDelete(cmd);
-        break;
-      case 'openRead':
-        handleOpenRead(cmd);
         break;
       case 'shutdown':
         unawaited(handleShutdown(cmd['replyPort'] as SendPort));

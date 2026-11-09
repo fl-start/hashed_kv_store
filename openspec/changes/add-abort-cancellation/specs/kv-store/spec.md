@@ -19,10 +19,10 @@ The system SHALL provide `KvAbortController`, `KvAbortSignal`, and `KvAbortExcep
 - **WHEN** an active write is aborted and another write is queued for the same `(key, extension)`
 - **THEN** the queued write proceeds after cleanup
 
-#### Scenario: Routed read cancellation
+#### Scenario: Read cancellation
 
-- **WHEN** a read is performed with a non-null `signal` on a spawned client and `signal` is aborted during streaming
-- **THEN** worker-side file streaming stops and the caller receives `KvAbortException`
+- **WHEN** a read is performed with a non-null `signal` and `signal` is aborted during streaming
+- **THEN** the read stops in the caller isolate and the caller receives `KvAbortException`
 
 ## MODIFIED Requirements
 

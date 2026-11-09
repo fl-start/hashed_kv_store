@@ -53,18 +53,6 @@ class _QueuedWrite {
   });
 }
 
-class _ReadContext {
-  final int readId;
-  final SendPort chunkPort;
-  StreamSubscription<List<int>>? subscription;
-  var cancelled = false;
-
-  _ReadContext({
-    required this.readId,
-    required this.chunkPort,
-  });
-}
-
 class _QueuedDelete {
   final String key;
   final String ext;
@@ -105,12 +93,10 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   final writes = <int, _WriteContext>{};
   final creditPortsForWrite = <int, SendPort>{};
   final writeRequestIdForWriteId = <int, int>{};
-  final activeReads = <int, _ReadContext>{};
   // Why a write failed, kept until its writer asks with writeEnd or gives up.
   final failedWrites = <int, Map<String, dynamic>>{};
 
   var nextWriteId = 1;
-  var nextReadId = 1;
 
   String chanId(String key, String ext) => '$key::$ext';
 
@@ -391,19 +377,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     kvSendAbort(replyPort);
   }
 
-  Future<void> cancelRead(int readId, {SendPort? replyPort}) async {
-    final ctx = activeReads.remove(readId);
-    if (ctx == null) {
-      kvSendAbort(replyPort);
-      return;
-    }
-
-    ctx.cancelled = true;
-    await ctx.subscription?.cancel();
-    ctx.chunkPort.send(<String, dynamic>{'aborted': true});
-    kvSendAbort(replyPort);
-  }
-
   await for (final raw in cmdPort) {
     final cmd = raw as _Cmd;
     final type = cmd['type'] as String;
@@ -562,62 +535,6 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
 
       case 'abortWrite':
         await handleAbortWrite(cmd);
-        break;
-
-      case 'openRead':
-        {
-          final key = cmd['key'] as String;
-          final ext = cmd['ext'] as String;
-          final filePath = cmd['filePath'] as String;
-          final chunkPort = cmd['chunkPort'] as SendPort;
-          final replyPort = cmd['replyPort'] as SendPort;
-          final readId = nextReadId++;
-          final file = File(filePath);
-          final ctx = _ReadContext(readId: readId, chunkPort: chunkPort);
-          activeReads[readId] = ctx;
-
-          try {
-            if (!await file.exists()) {
-              activeReads.remove(readId);
-              kvSendError(replyPort, KvNotFoundException(key, ext));
-              break;
-            }
-
-            kvSendOk(replyPort, <String, dynamic>{'readId': readId});
-            final stream = file.openRead();
-            ctx.subscription = stream.listen(
-              (chunk) {
-                if (ctx.cancelled) return;
-                final bytes =
-                    chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-                chunkPort.send(TransferableTypedData.fromList([bytes]));
-              },
-              onError: (Object error, StackTrace stackTrace) {
-                activeReads.remove(readId);
-                chunkPort.send(<String, dynamic>{
-                  'error': error.toString(),
-                  'type': error.runtimeType.toString(),
-                  'stackTrace': stackTrace.toString(),
-                });
-              },
-              onDone: () {
-                activeReads.remove(readId);
-                if (!ctx.cancelled) {
-                  chunkPort.send(null);
-                }
-              },
-              cancelOnError: true,
-            );
-          } catch (e, st) {
-            activeReads.remove(readId);
-            kvSendError(replyPort, e, st);
-          }
-        }
-        break;
-
-      case 'cancelRead':
-        await cancelRead(cmd['readId'] as int,
-            replyPort: cmd['replyPort'] as SendPort?);
         break;
 
       case 'delete':

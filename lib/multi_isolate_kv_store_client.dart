@@ -66,7 +66,6 @@ class MultiIsolateKvStoreClient {
   final _committing = <Future<void>>{};
 
   static var _nextWriteRequestId = 1;
-  static var _nextReadRequestId = 1;
 
   MultiIsolateKvStoreClient._(
     this._routerPort,
@@ -672,64 +671,28 @@ class MultiIsolateKvStoreClient {
   }
 
   /// Read the full value as bytes in the caller isolate.
+  ///
+  /// Aborting [signal] stops the read where it is and throws
+  /// [KvAbortException].
   Future<Uint8List> readBytes(
     String key, {
     String extension = 'bin',
     bool checkExists = true,
     KvAbortSignal? signal,
-  }) {
-    if (signal != null && _routerPort != null) {
-      return _readBytesRouted(
-        _rootDirPath,
-        key,
-        extension: extension,
-        checkExists: checkExists,
-        signal: signal,
-      );
-    }
-    return _readBytesAt(
-      _rootDirPath,
-      key,
-      extension: extension,
-      checkExists: checkExists,
-      signal: signal,
-    );
-  }
-
-  Future<Uint8List> _readBytesAt(
-    String rootDirPath,
-    String key, {
-    required String extension,
-    required bool checkExists,
-    KvAbortSignal? signal,
   }) async {
-    final file = _fileFor(rootDirPath, key, extension);
-
-    Future<Uint8List> readFuture() => file.readAsBytes();
-
-    try {
-      if (signal != null) {
-        return await raceWithAbort(readFuture(), signal);
+    if (signal == null) {
+      try {
+        return await _fileFor(_rootDirPath, key, extension).readAsBytes();
+      } catch (e) {
+        if (checkExists && kvIsNotFoundError(e)) {
+          throw KvNotFoundException(key, extension);
+        }
+        rethrow;
       }
-      return await readFuture();
-    } catch (e) {
-      if (checkExists && kvIsNotFoundError(e)) {
-        throw KvNotFoundException(key, extension);
-      }
-      rethrow;
     }
-  }
-
-  Future<Uint8List> _readBytesRouted(
-    String rootDirPath,
-    String key, {
-    required String extension,
-    required bool checkExists,
-    required KvAbortSignal signal,
-  }) async {
     final bytes = BytesBuilder(copy: false);
-    await for (final chunk in _readStreamRouted(
-      rootDirPath,
+    await for (final chunk in _readStreamAt(
+      _rootDirPath,
       key,
       extension: extension,
       checkExists: checkExists,
@@ -765,21 +728,15 @@ class MultiIsolateKvStoreClient {
   }
 
   /// Read using this client's [rootDirPath].
+  ///
+  /// Reads run in the caller isolate. Aborting [signal] stops the read where
+  /// it is and throws [KvAbortException].
   Stream<List<int>> readStream(
     String key, {
     String extension = 'bin',
     bool checkExists = true,
     KvAbortSignal? signal,
   }) {
-    if (signal != null && _routerPort != null) {
-      return _readStreamRouted(
-        _rootDirPath,
-        key,
-        extension: extension,
-        checkExists: checkExists,
-        signal: signal,
-      );
-    }
     return _readStreamAt(
       _rootDirPath,
       key,
@@ -797,15 +754,6 @@ class MultiIsolateKvStoreClient {
     bool checkExists = true,
     KvAbortSignal? signal,
   }) {
-    if (signal != null && _routerPort != null) {
-      return _readStreamRouted(
-        rootDirPath,
-        key,
-        extension: extension,
-        checkExists: checkExists,
-        signal: signal,
-      );
-    }
     return _readStreamAt(
       rootDirPath,
       key,
@@ -843,6 +791,9 @@ class MultiIsolateKvStoreClient {
         }
         yield input.current;
       }
+      // An abort while waiting for the next chunk ends the stream early. That
+      // must not pass for the end of the value.
+      if (aborted) throw KvAbortException(signal?.reason);
     } catch (e) {
       if (aborted && e is! KvAbortException) {
         throw KvAbortException(signal?.reason);
@@ -855,92 +806,6 @@ class MultiIsolateKvStoreClient {
       signal?.removeAbortListener(onAbort);
       await input.cancel();
     }
-  }
-
-  Stream<List<int>> _readStreamRouted(
-    String rootDirPath,
-    String key, {
-    required String extension,
-    required bool checkExists,
-    required KvAbortSignal signal,
-  }) async* {
-    signal.throwIfAborted();
-    _ensureWriteCapable();
-    final routerPort = _routerPort!;
-    final readRequestId = _nextReadRequestId++;
-
-    final chunkPort = ReceivePort();
-    final replyPort = ReceivePort();
-    routerPort.send(<String, dynamic>{
-      'type': 'openRead',
-      'key': key,
-      'ext': extension,
-      'readRequestId': readRequestId,
-      'chunkPort': chunkPort.sendPort,
-      'replyPort': replyPort.sendPort,
-    });
-
-    final Map<dynamic, dynamic> ack;
-    try {
-      ack = await _awaitReply(replyPort, signal: signal);
-    } catch (_) {
-      chunkPort.close();
-      rethrow;
-    }
-    if (ack['type'] == 'KvNotFoundException') {
-      chunkPort.close();
-      throw KvNotFoundException(key, extension);
-    }
-    try {
-      kvThrowIfError(ack);
-    } catch (_) {
-      chunkPort.close();
-      rethrow;
-    }
-
-    final readId = ack['readId'] as int;
-    var aborted = false;
-    void onAbort() {
-      if (aborted) return;
-      aborted = true;
-      routerPort.send(<String, dynamic>{
-        'type': 'cancelRead',
-        'readId': readId,
-        'key': key,
-      });
-      chunkPort.close();
-    }
-
-    signal.onAbort(onAbort);
-    Object? failure;
-    final stopListening = _onFailure((reason) {
-      failure = reason;
-      chunkPort.close();
-    });
-
-    try {
-      await for (final message in chunkPort) {
-        if (message is Map) {
-          if (message['aborted'] == true) {
-            throw KvAbortException(signal.reason);
-          }
-          kvThrowIfError(message);
-        } else if (message is TransferableTypedData) {
-          yield message.materialize().asUint8List();
-        } else if (message == null) {
-          break;
-        }
-      }
-    } finally {
-      stopListening();
-      signal.removeAbortListener(onAbort);
-      chunkPort.close();
-    }
-
-    if (aborted) {
-      throw KvAbortException(signal.reason);
-    }
-    if (failure != null) throw failure!;
   }
 
   /// Subscribes to and immediately cancels [data] so a caller-provided

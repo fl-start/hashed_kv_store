@@ -370,7 +370,7 @@ void main() {
     });
 
     group('read abort', () {
-      test('pre-aborted signal throws before streaming (routed)', () async {
+      test('pre-aborted signal throws before streaming', () async {
         const key = 'r:pre-abort';
         await store.writeFromStream(key, Stream.value(_payload(256 * 1024)));
 
@@ -383,7 +383,7 @@ void main() {
         );
       });
 
-      test('mid-stream abort stops routed readStream', () async {
+      test('mid-stream abort stops readStream', () async {
         const key = 'r:mid-stream';
         await store.writeFromStream(key, Stream.value(_payload(1024 * 1024)));
 
@@ -403,7 +403,7 @@ void main() {
         expect(received, lessThan(1024 * 1024));
       });
 
-      test('routed readStream returns full content when not aborted', () async {
+      test('readStream returns full content when not aborted', () async {
         const key = 'r:full';
         final payload = _payload(200 * 1024, 3);
         await store.writeFromStream(key, Stream.value(payload));
@@ -419,7 +419,7 @@ void main() {
         expect(bytes.last, equals(3));
       });
 
-      test('readBytes with pre-aborted signal throws (routed)', () async {
+      test('readBytes with pre-aborted signal throws', () async {
         const key = 'r:bytes-pre';
         await store.writeFromStream(key, Stream.value(_payload(128 * 1024)));
 
@@ -432,8 +432,7 @@ void main() {
         );
       });
 
-      test('readBytes returns full content when not aborted (routed)',
-          () async {
+      test('readBytes returns full content when not aborted', () async {
         const key = 'r:bytes-full';
         final payload = _payload(150 * 1024, 9);
         await store.writeFromStream(key, Stream.value(payload));
@@ -443,7 +442,7 @@ void main() {
         expect(bytes.length, equals(payload.length));
       });
 
-      test('readBytesAll with pre-aborted signal throws (routed)', () async {
+      test('readBytesAll with pre-aborted signal throws', () async {
         await store.writeFromStream('r:all:a', Stream.value(_payload(4096)));
         await store.writeFromStream('r:all:b', Stream.value(_payload(4096)));
 
@@ -457,6 +456,35 @@ void main() {
           ),
           throwsA(isA<KvAbortException>()),
         );
+      });
+
+      test('an abort while the read waits for disk still throws', () async {
+        const key = 'r:wait';
+        await store.writeFromStream(
+            key, Stream.value(_payload(4 * 1024 * 1024)));
+
+        for (var i = 0; i < 20; i++) {
+          final controller = KvAbortController();
+          final read = store.readBytes(key, signal: controller.signal);
+          // Lands while the first chunk is still being read.
+          controller.abort();
+          await expectLater(read, throwsA(isA<KvAbortException>()));
+        }
+      });
+
+      test('a read with a signal is not held up by writes', () async {
+        await store.writeFromStream(
+            'r:busy', Stream.value(_payload(32 * 1024)));
+        final hold = StreamController<List<int>>();
+        final held = store.writeFromStream('r:busy:w', hold.stream);
+        hold.add(_payload(1024));
+        final controller = KvAbortController();
+        final bytes = await store
+            .readBytes('r:busy', signal: controller.signal)
+            .timeout(const Duration(seconds: 5));
+        expect(bytes.length, equals(32 * 1024));
+        await hold.close();
+        await held;
       });
 
       test('readStreamAt honors signal', () async {

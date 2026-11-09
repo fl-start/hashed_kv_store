@@ -1175,7 +1175,7 @@ void main() {
       );
     });
 
-    test('abort read stops worker-side streaming', () async {
+    test('abort stops a read part way', () async {
       const key = 'abort:read';
       final payload = Uint8List.fromList(List.filled(64 * 1024, 7));
       await store.writeFromStream(key, Stream.value(payload));
