@@ -64,10 +64,14 @@ class KvWriteException implements Exception {
   final String? type;
   final String? stackTrace;
 
+  /// The operating system's error number, when a file operation failed.
+  final int? osErrorCode;
+
   KvWriteException(
     this.message, {
     this.type,
     this.stackTrace,
+    this.osErrorCode,
   });
 
   @override
@@ -87,6 +91,8 @@ Map<String, dynamic> kvErrorMessage(Object error, [StackTrace? stackTrace]) {
   return <String, dynamic>{
     'error': error.toString(),
     'type': error.runtimeType.toString(),
+    if (error is FileSystemException && error.osError != null)
+      'osErrorCode': error.osError!.errorCode,
     if (stackTrace != null) 'stackTrace': stackTrace.toString(),
   };
 }
@@ -145,5 +151,28 @@ KvWriteException kvWriteExceptionFrom(Map<dynamic, dynamic> response) {
     response['error'].toString(),
     type: response['type'] as String?,
     stackTrace: response['stackTrace'] as String?,
+    osErrorCode: response['osErrorCode'] as int?,
   );
+}
+
+/// Whether [error] failed because the disk or the user's quota is full.
+///
+/// Covers a [FileSystemException] from a caller-isolate write and a
+/// [KvWriteException] from a worker write.
+bool kvIsOutOfSpace(Object error) {
+  final code = switch (error) {
+    FileSystemException(:final osError) => osError?.errorCode,
+    KvWriteException(:final osErrorCode) => osErrorCode,
+    _ => null,
+  };
+  if (code == null) return false;
+  return _outOfSpaceCodes().contains(code);
+}
+
+/// ENOSPC and EDQUOT on POSIX; ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL on
+/// Windows. The same numbers mean other things on other systems.
+Set<int> _outOfSpaceCodes() {
+  if (Platform.isWindows) return const {39, 112};
+  if (Platform.isMacOS || Platform.isIOS) return const {28, 69};
+  return const {28, 122};
 }

@@ -144,14 +144,14 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     final now = DateTime.now();
     if (chunkLength >= flushThresholdBytes ||
         now.difference(ctx.lastFlushAt).inMilliseconds >= flushIntervalMs) {
-      await ctx.sink.flush();
+      await kvFlushSink(ctx.sink);
       ctx.lastFlushAt = now;
     }
   }
 
   Future<void> cleanupWriteContext(_WriteContext ctx) async {
     try {
-      await ctx.sink.flush();
+      await kvFlushSink(ctx.sink);
     } catch (_) {}
     try {
       await ctx.sink.close();
@@ -233,7 +233,7 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   }
 
   Future<void> completeWriteContext(_WriteContext ctx) async {
-    await ctx.sink.flush();
+    await kvFlushSink(ctx.sink);
     await ctx.sink.close();
 
     final durable = ctx.durable || fsyncOnClose;

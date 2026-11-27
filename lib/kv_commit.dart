@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -94,6 +95,22 @@ Future<void> kvPublishTempFile(File tempFile, File targetFile) async {
       delay = Duration(milliseconds: min(delay.inMilliseconds * 2, 200));
     }
   }
+}
+
+/// Flushes [sink], or throws the write error that already ended it.
+///
+/// `IOSink.flush()` never completes when a write failed while no flush was
+/// waiting: that error goes only to `done`. A full disk fails writes exactly
+/// like that, and the write would then hang forever instead of failing.
+Future<void> kvFlushSink(IOSink sink) {
+  final failed = Completer<void>();
+  sink.done.then<void>(
+    (_) {},
+    onError: (Object error, StackTrace stackTrace) {
+      if (!failed.isCompleted) failed.completeError(error, stackTrace);
+    },
+  );
+  return Future.any<void>([Future<void>.sync(sink.flush), failed.future]);
 }
 
 /// Opens [file] for writing, reporting a failed open from this call.

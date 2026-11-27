@@ -45,7 +45,7 @@ class KvDirectIo {
       final sink = await kvOpenSink(tempFile, mode: FileMode.write);
       try {
         await _pumpStreamIntoSink(data, sink, signal: signal);
-        await sink.flush();
+        await kvFlushSink(sink);
         await sink.close();
         if (durable) await kvSyncFile(tempFile);
         await kvPublishTempFile(tempFile, targetFile);
@@ -63,7 +63,7 @@ class KvDirectIo {
       final sink = await kvOpenSink(targetFile, mode: FileMode.append);
       try {
         await _pumpStreamIntoSink(data, sink, signal: signal);
-        await sink.flush();
+        await kvFlushSink(sink);
         await sink.close();
         if (durable) {
           await kvSyncFile(targetFile);
@@ -78,7 +78,7 @@ class KvDirectIo {
 
   Future<void> _closeQuietly(IOSink sink) async {
     try {
-      await sink.flush();
+      await kvFlushSink(sink);
     } catch (_) {}
     try {
       await sink.close();
