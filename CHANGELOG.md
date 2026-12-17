@@ -2,6 +2,8 @@
 
 ### Added
 
+- **`deleteFile`, `renameFile` and `clear`: change files by path through the store.** `deleteFile(path)` deletes a file in the store's folder whose key is no longer known (a path kept elsewhere, or a file an older layout left), after any write to that file; a missing file is fine. `renameFile(from, to)` moves one, also after writes to `from`. `clear()` deletes everything in the folder: writes running or queued there fail with `KvAbortException`, and commits in flight end first. Paths outside the folder are refused.
+- **Commands go to a worker by the file they touch**, not by key, so a write, a delete by key and a change by path to one file are handled in order by one worker, whichever store on an engine named it.
 - **`writeTransferable`: write a value another isolate packed.** The `TransferableTypedData` goes to the write worker as it is, so a value made on worker A can pass through the calling isolate to the store without being copied or read there. The handle is consumed.
 - **`KvWriteEngine`: one router and write-worker pool for several stores.** `KvWriteEngine.spawn()` starts the isolates once; `engine.open(rootDirPath: ...)` returns a `MultiIsolateKvStoreClient` for that folder that costs no isolates of its own. The same key in two stores never shares a write queue, an abort or a live subscription. Closing a store detaches only its folder (its temp-file sweep stops first, so the folder can be deleted right away); `engine.close()` closes every store on it, and a dead engine fails them all with `KvStoreClosedException`.
 
