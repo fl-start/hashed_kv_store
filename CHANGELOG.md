@@ -2,6 +2,7 @@
 
 ### Added
 
+- **`writeTransferable`: write a value another isolate packed.** The `TransferableTypedData` goes to the write worker as it is, so a value made on worker A can pass through the calling isolate to the store without being copied or read there. The handle is consumed.
 - **`KvWriteEngine`: one router and write-worker pool for several stores.** `KvWriteEngine.spawn()` starts the isolates once; `engine.open(rootDirPath: ...)` returns a `MultiIsolateKvStoreClient` for that folder that costs no isolates of its own. The same key in two stores never shares a write queue, an abort or a live subscription. Closing a store detaches only its folder (its temp-file sweep stops first, so the folder can be deleted right away); `engine.close()` closes every store on it, and a dead engine fails them all with `KvStoreClosedException`.
 
 ## 0.6.0

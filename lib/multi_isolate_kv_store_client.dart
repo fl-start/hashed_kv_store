@@ -425,6 +425,49 @@ class MultiIsolateKvStoreClient {
     bool truncateExisting = true,
     bool durable = false,
     KvAbortSignal? signal,
+  }) =>
+      _writeFrom(
+        key,
+        data,
+        extension: extension,
+        truncateExisting: truncateExisting,
+        durable: durable,
+        signal: signal,
+      );
+
+  /// Writes [data], a value another isolate packed, as the whole value for
+  /// [key]. The bytes are handed to the write worker as they are, so the
+  /// calling isolate neither copies nor reads them: a value made on worker A
+  /// can pass through this isolate to the store without a copy here.
+  ///
+  /// [data] is consumed: it can't be read or sent again afterwards. Otherwise
+  /// this works like [writeFromStream].
+  Future<void> writeTransferable(
+    String key,
+    TransferableTypedData data, {
+    String extension = 'bin',
+    bool truncateExisting = true,
+    bool durable = false,
+    KvAbortSignal? signal,
+  }) =>
+      _writeFrom(
+        key,
+        Stream<Object>.value(data),
+        extension: extension,
+        truncateExisting: truncateExisting,
+        durable: durable,
+        signal: signal,
+      );
+
+  /// Chunks are byte lists, wrapped here, or [TransferableTypedData], sent
+  /// as they are.
+  Future<void> _writeFrom(
+    String key,
+    Stream<Object> data, {
+    required String extension,
+    required bool truncateExisting,
+    required bool durable,
+    KvAbortSignal? signal,
   }) async {
     if (signal?.aborted ?? false) {
       // Abort happened before we subscribed; still drain the caller's stream so
@@ -509,7 +552,7 @@ class MultiIsolateKvStoreClient {
     var credits = _writeMaxInFlightChunks;
     Completer<void>? creditWaiter;
     Object? failure;
-    final input = StreamIterator<List<int>>(data);
+    final input = StreamIterator<Object>(data);
 
     // Anything that ends this write early comes through here. It may arrive
     // while the loop below waits for the caller's data or for credits, so it
@@ -554,8 +597,14 @@ class MultiIsolateKvStoreClient {
           credits--;
         }
 
-        final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
-        final transferable = TransferableTypedData.fromList([bytes]);
+        final TransferableTypedData transferable;
+        if (chunk is TransferableTypedData) {
+          transferable = chunk;
+        } else {
+          final list = chunk as List<int>;
+          final bytes = list is Uint8List ? list : Uint8List.fromList(list);
+          transferable = TransferableTypedData.fromList([bytes]);
+        }
         workerPort.send(<String, dynamic>{
           'type': 'writeChunk',
           'writeId': writeId,
@@ -872,7 +921,7 @@ class MultiIsolateKvStoreClient {
   /// Subscribes to and immediately cancels [data] so a caller-provided
   /// single-subscription stream can complete its own `close()` even when the
   /// write is aborted before the main pump loop subscribes.
-  Future<void> _drainAndCancel(Stream<List<int>> data) async {
+  Future<void> _drainAndCancel(Stream<Object> data) async {
     try {
       final sub = data.listen(null, cancelOnError: true);
       await sub.cancel();
