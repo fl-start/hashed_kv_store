@@ -26,11 +26,14 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   final int flushIntervalMs = args[6] as int;
   final SendPort lifeline = args[7] as SendPort;
 
-  int workerIndexForKey(String key) {
-    final digest = HashedKvPath.crockfordBase32ForKey(key);
+  // Commands go to a worker by the file they touch, so a write, a delete of
+  // its key and a delete or rename by that file's path all reach the same
+  // worker, in order, whichever store or spelling named the file.
+  int workerIndexForPath(String path) {
+    final id = kvPathId(path);
     var hash = 0;
-    for (var i = 0; i < digest.length && i < 4; i++) {
-      hash = (hash * 31 + digest.codeUnitAt(i)) & 0x7fffffff;
+    for (var i = 0; i < id.length; i++) {
+      hash = (hash * 31 + id.codeUnitAt(i)) & 0x7fffffff;
     }
     return hash % numWriteWorkers;
   }
@@ -127,7 +130,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
       return;
     }
     scopeKey(cmd);
-    final workerIdx = workerIndexForKey(cmd['key'] as String);
+    final workerIdx = workerIndexForPath(cmd['filePath'] as String);
     final trace = KvTraceWrite.begin(key);
     trace?.event('router_open_write', {'ext': ext, 'worker': workerIdx});
     writeWorkers[workerIdx].send(cmd);
@@ -136,12 +139,30 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   void handleDelete(_Cmd cmd) {
     cmd['filePath'] = filePathFor(cmd);
     scopeKey(cmd);
-    writeWorkers[workerIndexForKey(cmd['key'] as String)].send(cmd);
+    writeWorkers[workerIndexForPath(cmd['filePath'] as String)].send(cmd);
   }
 
   void forwardToWorker(_Cmd cmd) {
+    final path = filePathFor(cmd);
     scopeKey(cmd);
-    writeWorkers[workerIndexForKey(cmd['key'] as String)].send(cmd);
+    writeWorkers[workerIndexForPath(path)].send(cmd);
+  }
+
+  /// A delete or rename by path goes to the worker that writes that file.
+  void forwardByPath(_Cmd cmd, String path) {
+    writeWorkers[workerIndexForPath(path)].send(cmd);
+  }
+
+  /// Every worker drops its writes in the root, then answers on the reply
+  /// port, which first learns how many answers to wait for.
+  void handleClearRoot(_Cmd cmd) {
+    cmd['root'] = cmd['root'] as String? ?? rootDirPath;
+    (cmd['replyPort'] as SendPort).send(<String, dynamic>{
+      'workers': writeWorkers.length,
+    });
+    for (final port in writeWorkers) {
+      port.send(cmd);
+    }
   }
 
   void handleAttachRoot(_Cmd cmd) {
@@ -206,6 +227,15 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
         break;
       case 'delete':
         handleDelete(cmd);
+        break;
+      case 'deleteFile':
+        forwardByPath(cmd, cmd['path'] as String);
+        break;
+      case 'renameFile':
+        forwardByPath(cmd, cmd['from'] as String);
+        break;
+      case 'clearRoot':
+        handleClearRoot(cmd);
         break;
       case 'attachRoot':
         handleAttachRoot(cmd);

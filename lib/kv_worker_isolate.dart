@@ -3,6 +3,8 @@ import 'dart:isolate';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:path/path.dart' as p;
+
 import 'hashed_kv_path.dart';
 import 'kv_commit.dart';
 import 'kv_exceptions.dart';
@@ -59,11 +61,15 @@ class _QueuedDelete {
   final SendPort replyPort;
   final String? filePath;
 
+  /// Set for a rename by path: the file moves here instead of being deleted.
+  final String? renameTo;
+
   _QueuedDelete({
     required this.key,
     required this.ext,
     required this.replyPort,
     this.filePath,
+    this.renameTo,
   });
 }
 
@@ -97,6 +103,8 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
   final failedWrites = <int, Map<String, dynamic>>{};
   // Commits running beside the command loop; see 'writeEnd'.
   final committing = <Future<void>>{};
+  // The writes those commits publish, so a change by path finds them.
+  final committingWrites = <int, _WriteContext>{};
 
   var nextWriteId = 1;
 
@@ -120,6 +128,39 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     if (await file.exists()) {
       await file.delete();
     }
+  }
+
+  /// Deletes the file at [path], or moves it to [renameTo].
+  Future<void> changeFile(String path, String? renameTo) async {
+    if (renameTo == null) {
+      try {
+        await File(path).delete();
+      } on FileSystemException catch (e) {
+        if (!kvIsPathNotFound(e)) rethrow;
+      }
+      return;
+    }
+    await Directory(p.dirname(renameTo)).create(recursive: true);
+    await kvPublishTempFile(File(path), File(renameTo));
+  }
+
+  /// The key and extension of a write, running, committing or queued, to
+  /// the file [pathId] names ([kvPathId]).
+  ({String key, String ext})? writeToPath(String pathId) {
+    for (final ctx in [...writes.values, ...committingWrites.values]) {
+      if (kvPathId(ctx.targetFile.path) == pathId) {
+        return (key: ctx.key, ext: ctx.ext);
+      }
+    }
+    for (final queue in pendingWritesForKey.values) {
+      for (final queued in queue) {
+        final file = fileFor(queued.key, queued.ext, filePath: queued.filePath);
+        if (kvPathId(file.path) == pathId) {
+          return (key: queued.key, ext: queued.ext);
+        }
+      }
+    }
+    return null;
   }
 
   void notifySubscribers(String key, String ext, List<int> chunk) {
@@ -250,7 +291,11 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
     while (queue.isNotEmpty) {
       final next = queue.removeAt(0);
       try {
-        await deleteKey(next.key, next.ext, filePath: next.filePath);
+        if (next.renameTo != null) {
+          await changeFile(next.filePath!, next.renameTo);
+        } else {
+          await deleteKey(next.key, next.ext, filePath: next.filePath);
+        }
         kvSendOk(next.replyPort);
       } catch (e, st) {
         kvSendError(next.replyPort, e, st);
@@ -540,7 +585,11 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
           // for that key still queue behind it.
           final commit = commitWrite(ctx, writeId, replyPort);
           committing.add(commit);
-          unawaited(commit.whenComplete(() => committing.remove(commit)));
+          committingWrites[writeId] = ctx;
+          unawaited(commit.whenComplete(() {
+            committing.remove(commit);
+            committingWrites.remove(writeId);
+          }));
         }
         break;
 
@@ -583,6 +632,82 @@ void kvWriteWorkerIsolateEntry(List<dynamic> args) async {
           } catch (e, st) {
             kvSendError(replyPort, e, st);
           }
+        }
+        break;
+
+      case 'deleteFile':
+      case 'renameFile':
+        {
+          final replyPort = cmd['replyPort'] as SendPort?;
+          final path = (cmd['path'] ?? cmd['from']) as String;
+          final renameTo = cmd['to'] as String?;
+          // After a write to the same file, as a delete by key would be.
+          final busy = writeToPath(kvPathId(path));
+          if (busy != null) {
+            pendingDeletesForKey
+                .putIfAbsent(chanId(busy.key, busy.ext), () => [])
+                .add(_QueuedDelete(
+                  key: busy.key,
+                  ext: busy.ext,
+                  replyPort: replyPort!,
+                  filePath: path,
+                  renameTo: renameTo,
+                ));
+            break;
+          }
+          try {
+            await changeFile(path, renameTo);
+            kvSendOk(replyPort);
+          } catch (e, st) {
+            kvSendError(replyPort, e, st);
+          }
+        }
+        break;
+
+      case 'clearRoot':
+        {
+          final rootId = kvPathId(cmd['root'] as String);
+          final replyPort = cmd['replyPort'] as SendPort?;
+          bool inRoot(String path) => kvPathIdWithin(rootId, kvPathId(path));
+          const reason = 'The store was cleared';
+
+          // Queued writes in the folder are dropped: their files go anyway.
+          for (final k in pendingWritesForKey.keys.toList()) {
+            final queue = pendingWritesForKey[k]!;
+            queue.removeWhere((queued) {
+              final file =
+                  fileFor(queued.key, queued.ext, filePath: queued.filePath);
+              if (!inRoot(file.path)) return false;
+              kvSendAbort(queued.replyPort, reason);
+              return true;
+            });
+            if (queue.isEmpty) pendingWritesForKey.remove(k);
+          }
+
+          // Running writes in the folder fail as aborted: their writer learns
+          // it from its next credit or from writeEnd.
+          for (final entry in writes.entries.toList()) {
+            final ctx = entry.value;
+            if (!inRoot(ctx.targetFile.path)) continue;
+            final failure = <String, dynamic>{
+              'aborted': true,
+              'reason': reason,
+            };
+            failedWrites[entry.key] = failure;
+            creditPortsForWrite.remove(entry.key)?.send(failure);
+            writeRequestIdForWriteId.remove(entry.key);
+            writes.remove(entry.key);
+            await cleanupWriteContext(ctx);
+            endChannel(ctx.key, ctx.ext);
+            final k = chanId(ctx.key, ctx.ext);
+            activeWriteIdForKey[k] = null;
+            await processPendingDeletes(k);
+            await startQueuedWrite(k);
+          }
+
+          // A commit still running would publish its file after the clear.
+          await Future.wait(committing.toList(growable: false));
+          kvSendOk(replyPort);
         }
         break;
 

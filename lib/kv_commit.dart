@@ -63,6 +63,18 @@ Future<void> kvSweepAbandonedTempFiles(
   } on FileSystemException catch (_) {}
 }
 
+/// [path] spelled one way, so two spellings of one file compare equal:
+/// absolute and normalized, and case-folded on Windows, whose file names
+/// ignore case.
+String kvPathId(String path) {
+  final normalized = p.normalize(p.absolute(path));
+  return Platform.isWindows ? normalized.toLowerCase() : normalized;
+}
+
+/// Whether [pathId] is [rootId] or lies inside it, both from [kvPathId].
+bool kvPathIdWithin(String rootId, String pathId) =>
+    pathId == rootId || p.isWithin(rootId, pathId);
+
 /// A temp path next to [targetPath] that no other writer is using.
 ///
 /// Write ids restart in every worker and client, so they can't name it.

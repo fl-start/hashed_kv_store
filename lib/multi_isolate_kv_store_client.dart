@@ -570,7 +570,11 @@ class MultiIsolateKvStoreClient {
     final stopListening = _onFailure(stop);
     final creditSubscription = creditPort?.listen((message) {
       if (message is Map) {
-        stop(kvWriteExceptionFrom(message));
+        stop(
+          message['aborted'] == true
+              ? KvAbortException(message['reason'])
+              : kvWriteExceptionFrom(message),
+        );
         return;
       }
       credits++;
@@ -955,6 +959,93 @@ class MultiIsolateKvStoreClient {
       folderHierarchyLevels: _folderHierarchyLevels,
     );
     await direct.delete(key, extension: extension);
+  }
+
+  /// Deletes the file at [path] in this store's folder, after any write to
+  /// that file. For a value whose key is no longer known (its path was kept
+  /// elsewhere) and for files an older layout left in the folder. A missing
+  /// file is not an error. [path] is absolute or relative to [rootDirPath].
+  Future<void> deleteFile(String path) => _fileCommand(<String, dynamic>{
+        'type': 'deleteFile',
+        'path': _pathInRoot(path),
+      });
+
+  /// Renames the file at [from] to [to], both in this store's folder, after
+  /// any write to [from]. Replaces [to]. Fails when [from] is missing.
+  ///
+  /// Only writes to [from] are waited for: rename to a path the store may be
+  /// writing at the same moment and either file can win.
+  Future<void> renameFile(String from, String to) =>
+      _fileCommand(<String, dynamic>{
+        'type': 'renameFile',
+        'from': _pathInRoot(from),
+        'to': _pathInRoot(to),
+      });
+
+  /// Deletes everything in this store's folder. Writes running or queued in
+  /// it fail with [KvAbortException], and commits in flight end first, so
+  /// nothing written before the call survives it. The store stays open;
+  /// writes started after the call run as usual.
+  Future<void> clear() async {
+    _ensureWriteCapable();
+    final replyPort = ReceivePort();
+    final done = Completer<void>();
+    int? expected;
+    var answers = 0;
+    Object? error;
+    final stopListening = _onFailure((failure) {
+      if (!done.isCompleted) done.completeError(failure);
+    });
+    replyPort.listen((message) {
+      final reply = message as Map;
+      if (reply.containsKey('workers')) {
+        expected = reply['workers'] as int;
+      } else {
+        answers++;
+        if (reply['error'] != null) error ??= kvWriteExceptionFrom(reply);
+      }
+      if (answers == expected && !done.isCompleted) done.complete();
+    });
+    _toRouter(_routerPort!, <String, dynamic>{
+      'type': 'clearRoot',
+      'replyPort': replyPort.sendPort,
+    });
+    try {
+      await done.future;
+    } finally {
+      stopListening();
+      replyPort.close();
+    }
+    if (error != null) throw error!;
+
+    final root = Directory(_rootDirPath);
+    if (!await root.exists()) return;
+    await for (final entity in root.list(followLinks: false)) {
+      try {
+        await entity.delete(recursive: true);
+      } on FileSystemException catch (e) {
+        if (!kvIsPathNotFound(e)) rethrow;
+      }
+    }
+  }
+
+  Future<void> _fileCommand(Map<String, dynamic> cmd) async {
+    _ensureWriteCapable();
+    final replyPort = ReceivePort();
+    cmd['replyPort'] = replyPort.sendPort;
+    _toRouter(_routerPort!, cmd);
+    kvThrowIfError(await _awaitReply(replyPort));
+  }
+
+  /// [path] as an absolute path, which must lie inside [rootDirPath].
+  String _pathInRoot(String path) {
+    final full = p.normalize(
+      p.isAbsolute(path) ? path : p.join(_rootDirPath, path),
+    );
+    if (!p.isWithin(_rootDirPath, full)) {
+      throw ArgumentError.value(path, 'path', 'is not inside $_rootDirPath');
+    }
+    return full;
   }
 
   Future<void> delete(String key, {String extension = 'bin'}) async {
