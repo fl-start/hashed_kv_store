@@ -1,3 +1,9 @@
+## Unreleased
+
+### Added
+
+- **`KvWriteEngine`: one router and write-worker pool for several stores.** `KvWriteEngine.spawn()` starts the isolates once; `engine.open(rootDirPath: ...)` returns a `MultiIsolateKvStoreClient` for that folder that costs no isolates of its own. The same key in two stores never shares a write queue, an abort or a live subscription. Closing a store detaches only its folder (its temp-file sweep stops first, so the folder can be deleted right away); `engine.close()` closes every store on it, and a dead engine fails them all with `KvStoreClosedException`.
+
 ## 0.6.0
 
 ### Changed

@@ -10,6 +10,12 @@ import 'kv_worker_isolate.dart';
 typedef _Cmd = Map<String, dynamic>;
 
 /// Router isolate entry.
+///
+/// With an empty root the router serves a [KvWriteEngine]: each command
+/// names its store's root and folder levels, and stores attach and detach
+/// with `attachRoot` and `detachRoot`. Keys are scoped by root before they
+/// reach a worker, so the same key in two stores never shares a write queue,
+/// an abort or a live subscription.
 void kvRouterIsolateEntry(List<dynamic> args) async {
   final String rootDirPath = args[0] as String;
   final SendPort initPort = args[1] as SendPort;
@@ -34,7 +40,18 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   final childCount = numWriteWorkers;
 
   var shuttingDown = false;
-  Future<void> sweep = Future<void>.value();
+  // Temp-file sweeps by root, and how many stores have each root open.
+  final sweeps = <String, Future<void>>{};
+  final attached = <String, int>{};
+
+  void startSweep(String root) {
+    sweeps[root] = kvSweepAbandonedTempFiles(
+      root,
+      shouldStop: () =>
+          shuttingDown || (rootDirPath != root && (attached[root] ?? 0) == 0),
+    );
+  }
+
   var childrenExited = 0;
   String? lastChildError;
 
@@ -85,41 +102,67 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     writeWorkers.add(await init.first as SendPort);
   }
 
+  /// The value's file for [cmd], from the store's root when it names one.
+  String filePathFor(_Cmd cmd) => HashedKvPath.pathForKey(
+        cmd['root'] as String? ?? rootDirPath,
+        cmd['key'] as String,
+        cmd['ext'] as String,
+        cmd['levels'] as int? ?? folderHierarchyLevels,
+      );
+
+  /// Scopes the key of a shared engine's command by its store's root.
+  void scopeKey(_Cmd cmd) {
+    final root = cmd['root'] as String?;
+    if (root != null) cmd['key'] = '$root\u0000${cmd['key']}';
+  }
+
   void handleOpenWrite(_Cmd cmd) {
     final key = cmd['key'] as String;
     final ext = cmd['ext'] as String;
     final replyPort = cmd['replyPort'] as SendPort;
-    final workerIdx = workerIndexForKey(key);
-    final trace = KvTraceWrite.begin(key);
-    trace?.event('router_open_write', {'ext': ext, 'worker': workerIdx});
-
     try {
-      cmd['filePath'] = HashedKvPath.pathForKey(
-        rootDirPath,
-        key,
-        ext,
-        folderHierarchyLevels,
-      );
+      cmd['filePath'] = filePathFor(cmd);
     } catch (e, st) {
       kvSendError(replyPort, e, st);
       return;
     }
+    scopeKey(cmd);
+    final workerIdx = workerIndexForKey(cmd['key'] as String);
+    final trace = KvTraceWrite.begin(key);
+    trace?.event('router_open_write', {'ext': ext, 'worker': workerIdx});
     writeWorkers[workerIdx].send(cmd);
   }
 
   void handleDelete(_Cmd cmd) {
-    final key = cmd['key'] as String;
-    cmd['filePath'] = HashedKvPath.pathForKey(
-      rootDirPath,
-      key,
-      cmd['ext'] as String,
-      folderHierarchyLevels,
-    );
-    writeWorkers[workerIndexForKey(key)].send(cmd);
+    cmd['filePath'] = filePathFor(cmd);
+    scopeKey(cmd);
+    writeWorkers[workerIndexForKey(cmd['key'] as String)].send(cmd);
   }
 
   void forwardToWorker(_Cmd cmd) {
+    scopeKey(cmd);
     writeWorkers[workerIndexForKey(cmd['key'] as String)].send(cmd);
+  }
+
+  void handleAttachRoot(_Cmd cmd) {
+    final root = cmd['root'] as String;
+    final count = (attached[root] ?? 0) + 1;
+    attached[root] = count;
+    if (count == 1) startSweep(root);
+    kvSendOk(cmd['replyPort'] as SendPort);
+  }
+
+  /// Answers once the root's sweep has stopped, so the caller may delete it.
+  Future<void> handleDetachRoot(_Cmd cmd) async {
+    final root = cmd['root'] as String;
+    final count = (attached[root] ?? 1) - 1;
+    if (count <= 0) {
+      attached.remove(root);
+      await sweeps.remove(root);
+    } else {
+      attached[root] = count;
+    }
+    kvSendOk(cmd['replyPort'] as SendPort);
   }
 
   Future<void> handleShutdown(SendPort replyPort) async {
@@ -134,7 +177,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
     }
     await allChildrenExited.future;
     // A caller deleting the root right after close must not find it held open.
-    await sweep;
+    await Future.wait(sweeps.values);
     kvSendOk(replyPort);
     Isolate.exit();
   }
@@ -143,10 +186,7 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
   initPort.send(routerPort.sendPort);
   // In the router, which otherwise only forwards: the listing runs on dart:io's
   // own threads and nothing waits for it except shutdown.
-  sweep = kvSweepAbandonedTempFiles(
-    rootDirPath,
-    shouldStop: () => shuttingDown,
-  );
+  if (rootDirPath.isNotEmpty) startSweep(rootDirPath);
 
   // Every command is forwarded before the next one is read, so commands for a
   // worker reach it in the order they arrived. An abort or delete that
@@ -166,6 +206,12 @@ void kvRouterIsolateEntry(List<dynamic> args) async {
         break;
       case 'delete':
         handleDelete(cmd);
+        break;
+      case 'attachRoot':
+        handleAttachRoot(cmd);
+        break;
+      case 'detachRoot':
+        unawaited(handleDetachRoot(cmd));
         break;
       case 'shutdown':
         unawaited(handleShutdown(cmd['replyPort'] as SendPort));

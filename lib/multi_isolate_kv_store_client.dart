@@ -54,6 +54,9 @@ class _RouterWatch {
 class MultiIsolateKvStoreClient {
   final SendPort? _routerPort;
   final _RouterWatch? _routerWatch;
+
+  /// Set when this client is one of a [KvWriteEngine]'s stores.
+  KvWriteEngine? _engine;
   final String _rootDirPath;
   final int _folderHierarchyLevels;
   final int _writeMaxInFlightChunks;
@@ -87,6 +90,15 @@ class MultiIsolateKvStoreClient {
 
   /// The router's port, so tests can make its isolate fail. Not for other use.
   SendPort? get debugRouterPort => _routerPort;
+
+  /// Sends [cmd] to the router, naming this store's root on a shared engine.
+  void _toRouter(SendPort routerPort, Map<String, dynamic> cmd) {
+    if (_engine != null) {
+      cmd['root'] = _rootDirPath;
+      cmd['levels'] = _folderHierarchyLevels;
+    }
+    routerPort.send(cmd);
+  }
 
   void _failInFlightCalls(Object failure) {
     _closed = true;
@@ -226,28 +238,12 @@ class MultiIsolateKvStoreClient {
     int pathCacheMaxEntries = 4096,
   }) async {
     _validateRootDirPath(rootDirPath);
-    if (numWriteWorkers <= 0) {
-      throw ArgumentError.value(
-        numWriteWorkers,
-        'numWriteWorkers',
-        'must be greater than zero',
-      );
-    }
+    _validateWriteOptions(
+      numWriteWorkers: numWriteWorkers,
+      flushThresholdBytes: flushThresholdBytes,
+      flushInterval: flushInterval,
+    );
     _validateFolderHierarchyLevels(folderHierarchyLevels);
-    if (flushThresholdBytes <= 0) {
-      throw ArgumentError.value(
-        flushThresholdBytes,
-        'flushThresholdBytes',
-        'must be greater than zero',
-      );
-    }
-    if (flushInterval.isNegative) {
-      throw ArgumentError.value(
-        flushInterval,
-        'flushInterval',
-        'must not be negative',
-      );
-    }
     if (writeMaxInFlightChunks < 0) {
       throw ArgumentError.value(
         writeMaxInFlightChunks,
@@ -268,6 +264,36 @@ class MultiIsolateKvStoreClient {
       wipeOnLayoutMismatch: wipeOnLayoutMismatch,
     );
 
+    final (routerPort, watch) = await _spawnRouter(
+      rootDirPath: rootDirPath,
+      numWriteWorkers: numWriteWorkers,
+      folderHierarchyLevels: folderHierarchyLevels,
+      fsyncOnClose: fsyncOnClose,
+      flushThresholdBytes: flushThresholdBytes,
+      flushInterval: flushInterval,
+    );
+    final client = MultiIsolateKvStoreClient._(
+      routerPort,
+      watch,
+      rootDirPath,
+      folderHierarchyLevels,
+      writeMaxInFlightChunks,
+      KvPathCache(maxEntries: pathCacheMaxEntries),
+    );
+    watch.onFailure = (cause) {
+      client._failInFlightCalls(KvStoreClosedException(cause));
+    };
+    return client;
+  }
+
+  static Future<(SendPort, _RouterWatch)> _spawnRouter({
+    required String rootDirPath,
+    required int numWriteWorkers,
+    required int folderHierarchyLevels,
+    required bool fsyncOnClose,
+    required int flushThresholdBytes,
+    required Duration flushInterval,
+  }) async {
     final watch = _RouterWatch();
     final init = ReceivePort();
     await Isolate.spawn(
@@ -291,18 +317,36 @@ class MultiIsolateKvStoreClient {
         throw KvStoreClosedException('The store failed while starting');
       }),
     ]) as SendPort;
-    final client = MultiIsolateKvStoreClient._(
-      routerPort,
-      watch,
-      rootDirPath,
-      folderHierarchyLevels,
-      writeMaxInFlightChunks,
-      KvPathCache(maxEntries: pathCacheMaxEntries),
-    );
-    watch.onFailure = (cause) {
-      client._failInFlightCalls(KvStoreClosedException(cause));
-    };
-    return client;
+    init.close();
+    return (routerPort, watch);
+  }
+
+  static void _validateWriteOptions({
+    required int numWriteWorkers,
+    required int flushThresholdBytes,
+    required Duration flushInterval,
+  }) {
+    if (numWriteWorkers <= 0) {
+      throw ArgumentError.value(
+        numWriteWorkers,
+        'numWriteWorkers',
+        'must be greater than zero',
+      );
+    }
+    if (flushThresholdBytes <= 0) {
+      throw ArgumentError.value(
+        flushThresholdBytes,
+        'flushThresholdBytes',
+        'must be greater than zero',
+      );
+    }
+    if (flushInterval.isNegative) {
+      throw ArgumentError.value(
+        flushInterval,
+        'flushInterval',
+        'must not be negative',
+      );
+    }
   }
 
   static void _validateRootDirPath(String rootDirPath) {
@@ -340,6 +384,23 @@ class MultiIsolateKvStoreClient {
     if (routerPort == null) return;
 
     await Future.wait(_committing.toList(growable: false));
+
+    final engine = _engine;
+    if (engine != null) {
+      // The engine goes on serving its other stores: only this root detaches,
+      // once its temp-file sweep has stopped.
+      final replyPort = ReceivePort();
+      routerPort.send(<String, dynamic>{
+        'type': 'detachRoot',
+        'root': _rootDirPath,
+        'replyPort': replyPort.sendPort,
+      });
+      await Future.any<Object?>([replyPort.first, _routerWatch!.exited]);
+      replyPort.close();
+      engine._clients.remove(this);
+      _failInFlightCalls(KvStoreClosedException('The store was closed'));
+      return;
+    }
 
     final replyPort = ReceivePort();
     routerPort.send(<String, dynamic>{
@@ -394,7 +455,7 @@ class MultiIsolateKvStoreClient {
     }
 
     final replyPort = ReceivePort();
-    routerPort.send(<String, dynamic>{
+    _toRouter(routerPort, <String, dynamic>{
       'type': 'openWrite',
       'key': key,
       'ext': extension,
@@ -583,7 +644,7 @@ class MultiIsolateKvStoreClient {
     final routerPort = _routerPort!;
 
     final recv = ReceivePort();
-    routerPort.send(<String, dynamic>{
+    _toRouter(routerPort, <String, dynamic>{
       'type': 'subscribeLive',
       'key': key,
       'ext': extension,
@@ -825,7 +886,7 @@ class MultiIsolateKvStoreClient {
     required int writeRequestId,
     int? writeId,
   }) {
-    routerPort.send(<String, dynamic>{
+    _toRouter(routerPort, <String, dynamic>{
       'type': 'abortWrite',
       'key': key,
       'ext': extension,
@@ -853,12 +914,162 @@ class MultiIsolateKvStoreClient {
     final routerPort = _routerPort!;
 
     final replyPort = ReceivePort();
-    routerPort.send(<String, dynamic>{
+    _toRouter(routerPort, <String, dynamic>{
       'type': 'delete',
       'key': key,
       'ext': extension,
       'replyPort': replyPort.sendPort,
     });
     kvThrowIfError(await _awaitReply(replyPort));
+  }
+}
+
+/// One router and write-worker pool shared by several stores, each in its
+/// own root folder. A store opened on the engine works like one from
+/// [MultiIsolateKvStoreClient.spawn], but costs no isolates of its own, so an
+/// app with many folders runs two or three isolates instead of that many per
+/// folder.
+///
+/// Closing a store detaches its root; the engine stays up for the others.
+/// [close] shuts the engine down, and its stores close with it. If one of
+/// the engine's isolates dies, every store on it fails its calls in flight
+/// with [KvStoreClosedException] and is closed, as a spawned store would be.
+class KvWriteEngine {
+  KvWriteEngine._(this._routerPort, this._watch) {
+    _watch.onFailure = (cause) {
+      _closed = true;
+      _failAll(KvStoreClosedException(cause));
+    };
+  }
+
+  final SendPort _routerPort;
+  final _RouterWatch _watch;
+  final _clients = <MultiIsolateKvStoreClient>{};
+  bool _closed = false;
+
+  /// Whether the engine was closed or one of its isolates died.
+  bool get isClosed => _closed;
+
+  /// Stores open on this engine.
+  int get storeCount => _clients.length;
+
+  /// Spawns the router and [numWriteWorkers] write workers.
+  static Future<KvWriteEngine> spawn({
+    int numWriteWorkers = 2,
+    bool fsyncOnClose = false,
+    int flushThresholdBytes = 64 * 1024,
+    Duration flushInterval = const Duration(milliseconds: 100),
+  }) async {
+    MultiIsolateKvStoreClient._validateWriteOptions(
+      numWriteWorkers: numWriteWorkers,
+      flushThresholdBytes: flushThresholdBytes,
+      flushInterval: flushInterval,
+    );
+    final (routerPort, watch) = await MultiIsolateKvStoreClient._spawnRouter(
+      rootDirPath: '',
+      numWriteWorkers: numWriteWorkers,
+      folderHierarchyLevels: 1,
+      fsyncOnClose: fsyncOnClose,
+      flushThresholdBytes: flushThresholdBytes,
+      flushInterval: flushInterval,
+    );
+    return KvWriteEngine._(routerPort, watch);
+  }
+
+  /// Opens the store in [rootDirPath] on this engine. Options mean what they
+  /// mean for [MultiIsolateKvStoreClient.spawn].
+  Future<MultiIsolateKvStoreClient> open({
+    required String rootDirPath,
+    int folderHierarchyLevels = 1,
+    int writeMaxInFlightChunks = 8,
+    bool wipeOnLayoutMismatch = false,
+    int pathCacheMaxEntries = 4096,
+  }) async {
+    if (_closed) throw StateError('KV write engine is closed');
+    MultiIsolateKvStoreClient._validateRootDirPath(rootDirPath);
+    MultiIsolateKvStoreClient._validateFolderHierarchyLevels(
+      folderHierarchyLevels,
+    );
+    if (writeMaxInFlightChunks < 0) {
+      throw ArgumentError.value(
+        writeMaxInFlightChunks,
+        'writeMaxInFlightChunks',
+        'must not be negative',
+      );
+    }
+    if (pathCacheMaxEntries < 0) {
+      throw ArgumentError.value(
+        pathCacheMaxEntries,
+        'pathCacheMaxEntries',
+        'must not be negative',
+      );
+    }
+
+    await ensureKvStoreLayout(
+      rootDirPath: rootDirPath,
+      wipeOnLayoutMismatch: wipeOnLayoutMismatch,
+    );
+
+    final replyPort = ReceivePort();
+    _routerPort.send(<String, dynamic>{
+      'type': 'attachRoot',
+      'root': rootDirPath,
+      'replyPort': replyPort.sendPort,
+    });
+    try {
+      await Future.any<Object?>([
+        replyPort.first,
+        _watch.exited.then<Object?>((_) {
+          throw KvStoreClosedException('The store\'s engine has stopped');
+        }),
+      ]);
+    } finally {
+      replyPort.close();
+    }
+
+    final client = MultiIsolateKvStoreClient._(
+      _routerPort,
+      _watch,
+      rootDirPath,
+      folderHierarchyLevels,
+      writeMaxInFlightChunks,
+      KvPathCache(maxEntries: pathCacheMaxEntries),
+    ).._engine = this;
+    if (_closed) {
+      client._failInFlightCalls(
+        KvStoreClosedException('The store\'s engine has stopped'),
+      );
+    } else {
+      _clients.add(client);
+    }
+    return client;
+  }
+
+  void _failAll(Object failure) {
+    for (final client in _clients.toList(growable: false)) {
+      client._failInFlightCalls(failure);
+    }
+    _clients.clear();
+  }
+
+  /// Shuts the router and workers down. Writes whose data has all been sent
+  /// finish first; the engine's stores are closed. Idempotent.
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    for (final client in _clients) {
+      client._closed = true;
+    }
+    await Future.wait([
+      for (final client in _clients) ...client._committing,
+    ]);
+    final replyPort = ReceivePort();
+    _routerPort.send(<String, dynamic>{
+      'type': 'shutdown',
+      'replyPort': replyPort.sendPort,
+    });
+    await Future.any<Object?>([replyPort.first, _watch.exited]);
+    replyPort.close();
+    _failAll(KvStoreClosedException('The store was closed'));
   }
 }
